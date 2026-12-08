@@ -1,0 +1,30 @@
+# Per-target data (symlink to a directory outside this repo)
+source
+source/
+
+# Tool output: raw target data
+/cache/
+/evidence/
+/workdir/
+*.sql
+*.sql.gz
+*.log.gz
+
+# Secrets
+.env
+*.pem
+*.key
+
+# Local Claude Code config
+.claude/settings.local.json
+.claude/CLAUDE.md
+.mcp.json
+
+# Working notes
+SPEC.md
+
+# OS, editor, Python
+.DS_Store
+.idea/
+__pycache__/
+.venv/
