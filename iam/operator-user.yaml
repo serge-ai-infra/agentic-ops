@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  agentic-ops operator: an IAM user whose only rights are to sign in with
+  `aws login` and take the read-only role. For accounts where the only sign-in
+  is the root user, which AWS never lets take a role. Created by `make onboard`
+  after a typed "yes"; no access keys, the console password is set outside
+  this template.
+
+Parameters:
+  UserName:
+    Type: String
+    Default: agentic-ops-operator
+  RoleName:
+    Type: String
+    Default: agentic-ops-readonly
+
+Resources:
+  Operator:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: !Ref UserName
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/SignInLocalDevelopmentAccess"   # aws login
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/IAMUserChangePassword"          # first sign-in
+      Policies:
+        - PolicyName: take-readonly-role
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: TakeRole
+                Effect: Allow
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}"
+                Action:
+                  - sts:AssumeRole
+                  - iam:GetRole
+
+Outputs:
+  UserArn:
+    Value: !GetAtt Operator.Arn

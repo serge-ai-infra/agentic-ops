@@ -1,0 +1,341 @@
+"""Pure helpers of tools/aws-role.py: naming, state, durations, the session cache."""
+
+import datetime
+import importlib.util
+import json
+import os
+import unittest
+
+PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "aws-role.py")
+spec = importlib.util.spec_from_file_location("aws_role", PATH)
+r = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(r)
+
+NOW = datetime.datetime(2026, 5, 14, 9, 0, tzinfo=datetime.timezone.utc)
+CREDS = {"AccessKeyId": "ASIAEXAMPLE", "SecretAccessKey": "secret", "SessionToken": "token",
+         "Expiration": "2026-05-14T10:00:00+00:00"}
+CACHE = {"deadline": "2026-05-14T17:00:00+00:00", "operator_profile": "agentic-ops-northwind-operator",
+         "role_arn": "arn:aws:iam::123456789012:role/agentic-ops-readonly", "credentials": CREDS}
+
+
+class Naming(unittest.TestCase):
+    def test_profiles_with_and_without_env(self):
+        self.assertEqual(r.profile_name("northwind"), "agentic-ops-northwind")
+        self.assertEqual(r.profile_name("northwind", "sandbox"), "agentic-ops-northwind-sandbox")
+        self.assertEqual(r.operator_profile_name("northwind", "sandbox"),
+                         "agentic-ops-northwind-sandbox-operator")
+
+    def test_names_are_restricted(self):
+        for bad in ("Northwind", "north wind", "-x", "a/b", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                r.profile_name(bad)
+
+    def test_make_args(self):
+        self.assertEqual(r.make_args("northwind"), "TARGET=northwind")
+        self.assertEqual(r.make_args("northwind", "sandbox"), "TARGET=northwind ENV=sandbox")
+
+    def test_account_id_is_twelve_digits(self):
+        self.assertTrue(r.valid_account("123456789012"))
+        for bad in ("12345678901", "1234567890123", "12345678901a", "", None):
+            self.assertFalse(r.valid_account(bad), bad)
+
+
+class State(unittest.TestCase):
+    def test_same_env_replaces(self):
+        state = r.merge_entry({}, {"env": "sandbox", "account": "111111111111"})
+        state = r.merge_entry(state, {"env": "sandbox", "account": "222222222222"})
+        self.assertEqual(state["accounts"], [{"env": "sandbox", "account": "222222222222"}])
+
+    def test_new_env_adds(self):
+        state = r.merge_entry({}, {"env": "sandbox", "account": "111111111111"})
+        state = r.merge_entry(state, {"env": None, "account": "222222222222"})
+        self.assertEqual(len(state["accounts"]), 2)
+        self.assertEqual(r.find_entry(state, None)["account"], "222222222222")
+        self.assertIsNone(r.find_entry(state, "prod"))
+
+
+class Duration(unittest.TestCase):
+    def test_accepted(self):
+        self.assertEqual(r.parse_duration("30m"), 1800)
+        self.assertEqual(r.parse_duration("1h"), 3600)
+        self.assertEqual(r.parse_duration("90m"), 5400)
+        self.assertEqual(r.parse_duration("12h"), 43200)
+
+    def test_refused(self):
+        for bad in ("0", "0h", "10m", "13h", "721m", "abc", "1d", "", None):
+            with self.assertRaises(ValueError, msg=bad):
+                r.parse_duration(bad)
+
+
+class Credentials(unittest.TestCase):
+    def at(self, hhmm):
+        h, m = map(int, hhmm.split(":"))
+        return datetime.datetime(2026, 5, 14, h, m, tzinfo=datetime.timezone.utc)
+
+    def test_live_credentials_are_served(self):
+        self.assertEqual(r.session_plan(CACHE, NOW), "serve")
+        out = json.loads(r.credential_output(CACHE, NOW, "northwind", "sandbox"))
+        self.assertEqual(out["Version"], 1)
+        self.assertEqual(out["SessionToken"], "token")
+        self.assertEqual(r.parse_time(out["Expiration"]), self.at("10:00"))
+
+    def test_renew_inside_the_window(self):
+        # credentials end 10:00; at 09:56 they are within the margin -> renew for 1h
+        self.assertEqual(r.session_plan(CACHE, self.at("09:56")), ("renew", 3600))
+        # near the deadline the renewal is shorter, but never under AWS's 15m minimum
+        late = dict(CACHE, credentials=dict(CREDS, Expiration="2026-05-14T16:30:00+00:00"))
+        self.assertEqual(r.session_plan(late, self.at("16:30")), ("renew", 1800))
+        self.assertEqual(r.session_plan(late, self.at("16:55")), ("renew", 900))
+
+    def test_served_expiration_never_passes_the_deadline(self):
+        cache = dict(CACHE, deadline="2026-05-14T09:30:00+00:00")
+        out = json.loads(r.credential_output(cache, NOW, "northwind"))
+        self.assertEqual(r.parse_time(out["Expiration"]), self.at("09:30"))
+
+    def test_after_the_deadline_names_make_login(self):
+        with self.assertRaisesRegex(ValueError, "ended.*make login TARGET=northwind ENV=sandbox"):
+            r.credential_output(CACHE, self.at("17:00"), "northwind", "sandbox")
+
+    def test_missing_session_names_make_login(self):
+        with self.assertRaisesRegex(ValueError, "make login TARGET=northwind$"):
+            r.credential_output(None, NOW, "northwind")
+        old_format = dict(CREDS)  # before the window existed: no deadline -> log in again
+        self.assertEqual(r.session_plan(old_format, NOW), "none")
+
+    def test_unrenewed_cache_is_not_served(self):
+        with self.assertRaisesRegex(ValueError, "cannot renew.*make login"):
+            r.credential_output(CACHE, self.at("09:58"), "northwind")
+
+    def test_time_left(self):
+        self.assertEqual(r.seconds_left(CACHE, NOW), 8 * 3600)
+        self.assertEqual(r.human(3540), "59m")
+        self.assertEqual(r.human(7200), "2h00m")
+        self.assertEqual(r.human(0), "expired")
+
+
+class Config(unittest.TestCase):
+    TEXT = ("[default]\nregion = eu-west-1\n\n"
+            "[profile agentic-ops-northwind-sandbox]\ncredential_process = x\nregion = eu-west-1\n\n"
+            "[profile other]\nregion = us-east-1\n")
+
+    def test_removes_only_that_profile(self):
+        out = r.remove_profile_text(self.TEXT, "agentic-ops-northwind-sandbox")
+        self.assertNotIn("agentic-ops-northwind-sandbox", out)
+        self.assertIn("[default]", out)
+        self.assertIn("[profile other]\nregion = us-east-1", out)
+
+    def test_section_ignores_position(self):
+        moved = r.remove_profile_text(self.TEXT, "agentic-ops-northwind-sandbox") + \
+            "\n[profile agentic-ops-northwind-sandbox]\ncredential_process = x\nregion = eu-west-1\n"
+        name = "agentic-ops-northwind-sandbox"
+        self.assertEqual(r.profile_section(self.TEXT, name), r.profile_section(moved, name))
+        self.assertEqual(r.profile_section(self.TEXT, name), "credential_process = x\nregion = eu-west-1")
+        self.assertEqual(r.profile_section(self.TEXT, "absent"), "")
+
+    def test_prefix_is_not_a_match(self):
+        out = r.remove_profile_text(self.TEXT, "agentic-ops-northwind")
+        self.assertEqual(out, self.TEXT)
+
+
+class ProfileKinds(unittest.TestCase):
+    def test_kinds_from_config_files(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cfg, cred = os.path.join(d, "config"), os.path.join(d, "credentials")
+            with open(cfg, "w") as f:
+                f.write("[default]\nregion = eu-west-1\n"
+                        "[profile a]\nlogin_session = x\n[profile b]\nsso_session = x\n"
+                        "[profile c]\nrole_arn = x\nsource_profile = a\n")
+            with open(cred, "w") as f:
+                f.write("[default]\naws_access_key_id = AKIAEXAMPLE\n")
+            old, os.environ["AWS_SHARED_CREDENTIALS_FILE"] = os.environ.get("AWS_SHARED_CREDENTIALS_FILE"), cred
+            saved, r.AWS_CONFIG = r.AWS_CONFIG, cfg
+            try:
+                kinds = r.profile_kinds()
+            finally:
+                r.AWS_CONFIG = saved
+                if old is None:
+                    del os.environ["AWS_SHARED_CREDENTIALS_FILE"]
+                else:
+                    os.environ["AWS_SHARED_CREDENTIALS_FILE"] = old
+        self.assertEqual(kinds, {"default": "keys", "a": "aws login", "b": "sso", "c": "role"})
+
+
+class Probe(unittest.TestCase):
+    def test_ok_shows_account_and_identity(self):
+        out = json.dumps({"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/ops"})
+        self.assertEqual(r.probe_status(0, out, ""), (True, "123456789012  user/ops"))
+
+    def test_failures_are_named(self):
+        cases = {
+            "An error occurred (InvalidClientTokenId) when calling GetCallerIdentity": "invalid keys",
+            "An error occurred (ExpiredToken) when calling GetCallerIdentity": "signed out",
+            "Error when retrieving token from sso: Token has expired and refresh failed": "signed out",
+            "Unable to locate credentials. You can configure credentials by running": "no credentials",
+            "something else entirely": "error",
+        }
+        for err, text in cases.items():
+            self.assertEqual(r.probe_status(255, "", err), (False, text), err)
+
+
+class Template(unittest.TestCase):
+    def test_same_template_ignores_trailing_whitespace(self):
+        local = "a: 1\nb:\n  - c\n"
+        self.assertTrue(r.same_template("a: 1  \nb:\n  - c", local))
+        self.assertFalse(r.same_template("a: 1\nb:\n  - d\n", local))
+        self.assertFalse(r.same_template({"a": 1}, local))
+
+
+class Root(unittest.TestCase):
+    def test_root_is_detected(self):
+        self.assertTrue(r.is_root("arn:aws:iam::123456789012:root"))
+        self.assertFalse(r.is_root("arn:aws:iam::123456789012:user/agentic-ops-operator"))
+        self.assertFalse(r.is_root("arn:aws:sts::123456789012:assumed-role/admin/ops"))
+
+    def test_temp_password_has_every_class(self):
+        for _ in range(50):
+            pw = r.temp_password()
+            self.assertEqual(len(pw), 24)
+            self.assertTrue(any(c.isupper() for c in pw) and any(c.islower() for c in pw))
+            self.assertTrue(any(c.isdigit() for c in pw) and any(not c.isalnum() for c in pw))
+
+
+class Denied(unittest.TestCase):
+    def test_access_denied_shapes(self):
+        self.assertTrue(r.denied("An error occurred (AccessDeniedException) when calling ..."))
+        self.assertTrue(r.denied("... with an explicit deny in an identity-based policy"))
+        self.assertFalse(r.denied("An error occurred (ResourceNotFoundException)"))
+
+
+class Answers(unittest.TestCase):
+    """A typo is answered with a reason and asked again, never an exit."""
+
+    def test_admin_profile_differs_from_operator(self):
+        self.assertEqual(r.admin_profile_name("northwind", "sandbox"), "agentic-ops-northwind-sandbox-admin")
+        self.assertNotEqual(r.admin_profile_name("northwind"), r.operator_profile_name("northwind"))
+
+    def test_name_problem(self):
+        self.assertIsNone(r.name_problem("northwind"))
+        self.assertIsNotNone(r.name_problem("North Wind"))
+        self.assertIsNotNone(r.name_problem(""))
+        self.assertIsNone(r.name_problem("", required=False))
+
+    def test_regions_problem(self):
+        enabled = ["us-east-1", "eu-west-1"]
+        self.assertIsNone(r.regions_problem("us-east-1, eu-west-1", enabled))
+        self.assertIn("eu-west-9", r.regions_problem("us-east-1,eu-west-9", enabled))
+        self.assertIsNotNone(r.regions_problem(" , ", enabled))
+        self.assertEqual(r.split_regions(" us-east-1 ,,eu-west-1"), ["us-east-1", "eu-west-1"])
+
+    def test_ask_until_asks_again(self):
+        answers, said = iter(["12345", "123456789012"]), []
+        ask, say = r.ask, r.say
+        r.ask, r.say = (lambda prompt, default="": next(answers)), said.append
+        try:
+            got = r.ask_until("Account ID", "", lambda v: None if r.valid_account(v) else "bad")
+        finally:
+            r.ask, r.say = ask, say
+        self.assertEqual(got, "123456789012")
+        self.assertEqual(len(said), 1)
+
+    def test_failed_new_sign_in_on_a_clean_mac_asks_again(self):
+        """No other profiles: a failed sign-in comes back, with what was typed as the default."""
+        seen, saved = [], (r.list_profiles, r.new_sign_in, r.say)
+
+        def fake(ours, typed):
+            seen.append(dict(typed))
+            if len(seen) == 1:
+                typed.update(account="123456789012", region="us-east-1")
+                return None
+            return ours, True, typed["account"], typed["region"]
+
+        r.list_profiles, r.new_sign_in, r.say = (lambda: []), fake, (lambda *a: None)
+        try:
+            got = r.sign_in("northwind", None, None)
+        finally:
+            r.list_profiles, r.new_sign_in, r.say = saved
+        self.assertEqual(got, ("agentic-ops-northwind-admin", True, "123456789012", "us-east-1"))
+        self.assertEqual(seen[1]["account"], "123456789012")
+
+
+class Disconnect(unittest.TestCase):
+    """Stacks are deleted where they are, and IAM has the last word."""
+
+    def run_with(self, entry, stacks, iam):
+        """stacks: {(stack, region)} that exist; iam: names IAM still reports after deletion."""
+        calls, saved = [], r.aws
+
+        def fake(*args, capture=True):
+            calls.append(args)
+            if args[:2] == ("cloudformation", "describe-stacks"):
+                if (args[3], args[-1]) in stacks:
+                    return "CREATE_COMPLETE"
+                raise RuntimeError("Stack with id %s does not exist" % args[3])
+            if args[0] == "iam" and args[1].startswith("get-"):
+                if args[3] in iam:
+                    return "{}"
+                raise RuntimeError("An error occurred (NoSuchEntity)")
+            return ""
+
+        r.aws = fake
+        try:
+            return r.delete_from_account(entry, "admin"), calls
+        finally:
+            r.aws = saved
+
+    def test_only_own_sign_in_profiles_are_removed(self):
+        made = {"operator_profile": "agentic-ops-northwind-operator", "operator_profile_created": True,
+                "admin_profile": "agentic-ops-northwind-admin", "admin_profile_created": True}
+        self.assertEqual(r.profiles_to_remove(made),
+                         ["agentic-ops-northwind-operator", "agentic-ops-northwind-admin"])
+        # Reconnect switched the admin to the operator's own profile, the flag went stale.
+        stale = dict(made, admin_profile="default")
+        self.assertEqual(r.profiles_to_remove(stale), ["agentic-ops-northwind-operator"])
+        self.assertEqual(r.profiles_to_remove({"operator_profile": "work", "operator_profile_created": False}), [])
+
+    def test_regions_most_likely_first(self):
+        self.assertEqual(r.stack_regions({"region": "eu-west-1", "regions": ["eu-west-1", "us-west-2"]}),
+                         ["eu-west-1", "us-west-2", "us-east-1"])
+        self.assertEqual(r.stack_regions({"stack_region": "us-east-1", "region": "eu-west-1"}),
+                         ["us-east-1", "eu-west-1"])
+
+    def test_old_entry_finds_the_stack_in_another_region(self):
+        entry = {"region": "eu-west-1", "regions": ["eu-west-1"]}
+        left, calls = self.run_with(entry, {(r.STACK, "us-east-1")}, set())
+        self.assertEqual(left, [])
+        deleted = [c for c in calls if c[:2] == ("cloudformation", "delete-stack")]
+        self.assertEqual(deleted[0][-1], "us-east-1")
+
+    def test_role_still_in_iam_is_reported(self):
+        entry = {"stack_region": "us-east-1", "operator_user": True}
+        left, _ = self.run_with(entry, set(), {r.ROLE})
+        self.assertEqual(len(left), 1)
+        self.assertIn("role " + r.ROLE, left[0])
+        self.assertIn("not found", left[0])
+
+
+class Orphans(unittest.TestCase):
+    def test_only_unused_agentic_ops_profiles(self):
+        entries = [{"profile": "agentic-ops-northwind", "operator_profile": "agentic-ops-northwind-operator",
+                    "admin_profile": "default"}]
+        profiles = ["default", "work", "agentic-ops-northwind", "agentic-ops-northwind-operator",
+                    "agentic-ops-northwind-sandbox-admin", "agentic-ops-old-operator"]
+        self.assertEqual(r.orphan_profiles(profiles, entries),
+                         ["agentic-ops-northwind-sandbox-admin", "agentic-ops-old-operator"])
+
+    def test_no_source_lists_nothing(self):
+        """Fresh clone or moved repo: entries are not linked yet, so no profile is called unused."""
+        said, saved = [], (r.SOURCE, r.say, r.profile_kinds)
+        r.SOURCE, r.say, r.profile_kinds = "/nonexistent/source", said.append, (lambda: {"agentic-ops-x": ""})
+        try:
+            r.clean_orphans()
+        finally:
+            r.SOURCE, r.say, r.profile_kinds = saved
+        self.assertEqual(said, [])
+
+    def test_nothing_connected_means_every_own_profile_is_left_over(self):
+        self.assertEqual(r.orphan_profiles(["default", "agentic-ops-x-admin"], []), ["agentic-ops-x-admin"])
+
+
+if __name__ == "__main__":
+    unittest.main()

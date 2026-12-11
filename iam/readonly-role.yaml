@@ -1,0 +1,115 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  agentic-ops discovery role: lists and describes infrastructure, reads no data.
+  Deployed once per account by `make onboard`, or by the account's admin.
+
+Parameters:
+  RoleName:
+    Type: String
+    Default: agentic-ops-readonly
+  TrustedPrincipalArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Who may assume the role. Empty = any principal in this account that is itself
+      allowed sts:AssumeRole on it (e.g. the operator's console sign-in).
+  MaxSessionSeconds:
+    Type: Number
+    Default: 43200
+    MinValue: 3600
+    MaxValue: 43200
+    Description: Per-credential cap. Chained sign-ins (aws login, SSO) get 1h regardless; make login renews inside its window.
+
+Conditions:
+  AnyPrincipalInAccount: !Equals [!Ref TrustedPrincipalArn, ""]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: agentic-ops discovery, read-only, no data access
+      MaxSessionDuration: !Ref MaxSessionSeconds
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [AnyPrincipalInAccount, !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root", !Ref TrustedPrincipalArn]
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: discovery
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Structure: what exists and how it is wired.
+              - Sid: Describe
+                Effect: Allow
+                Resource: "*"
+                Action:
+                  - ec2:Describe*
+                  - elasticloadbalancing:Describe*
+                  - autoscaling:Describe*
+                  - ecs:Describe*
+                  - ecs:List*
+                  - eks:Describe*
+                  - eks:List*
+                  - ecr:DescribeRepositories
+                  - rds:Describe*
+                  - rds:ListTagsForResource
+                  - elasticache:Describe*
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - s3:GetBucketTagging
+                  - s3:GetBucketLogging
+                  - route53:ListHostedZones
+                  - route53:ListResourceRecordSets
+                  - cloudfront:ListDistributions
+                  - acm:ListCertificates
+                  - acm:DescribeCertificate
+                  - wafv2:ListWebACLs
+                  - sqs:ListQueues
+                  - sns:ListTopics
+                  - logs:DescribeLogGroups
+                  - cloudwatch:DescribeAlarms
+                  - ssm:DescribeInstanceInformation
+                  - tag:GetResources
+                  - cloudformation:ListStacks
+                  - cloudformation:DescribeStacks
+        # Guard: even if someone attaches a broader policy later, data stays out of reach.
+        - PolicyName: no-data
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DenyDataAndAccess
+                Effect: Deny
+                Resource: "*"
+                Action:
+                  - s3:GetObject*
+                  - secretsmanager:GetSecretValue
+                  - ssm:GetParameter*
+                  - ssm:StartSession
+                  - ssm:SendCommand
+                  - kms:Decrypt
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                  - logs:StartQuery
+                  - lambda:GetFunction
+                  - lambda:ListFunctions
+                  - rds-db:connect
+                  - ec2:GetPasswordData
+                  - ec2:GetConsoleOutput
+                  - ec2:DescribeInstanceAttribute         # user data
+                  - ec2:DescribeLaunchTemplateVersions    # user data
+                  - ecs:DescribeTaskDefinition            # container environment variables
+                  - ecs:DescribeTasks                     # environment overrides
+                  - autoscaling:DescribeLaunchConfigurations  # user data
+                  - ec2:DescribeSpotInstanceRequests      # user data in the launch specification
+                  - ec2:DescribeSpotFleetRequests         # user data in the launch specification
+                  - lambda:GetFunctionConfiguration       # environment variables
+                  - logs:StartLiveTail                    # log events
+                  - ssm:GetCommandInvocation              # command output
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt Role.Arn

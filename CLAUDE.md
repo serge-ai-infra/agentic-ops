@@ -1,0 +1,68 @@
+# agentic-ops — agent contract
+
+A harness for investigating AWS estates read-only with Claude Code. This file
+is what the agent follows; `README.md` is for people.
+
+## Access
+
+1. Before the first AWS call in a session: `make check TARGET=<name>`.
+   - "not connected" → ask the operator to run `make onboard TARGET=<name>`.
+   - "session expired" / "no live session" → ask the operator to run `make login TARGET=<name>`.
+2. Use only the profile `agentic-ops-<target>[-<env>]`. No other `--profile`,
+   no credentials in environment variables.
+3. Never run `make onboard`, `make login`, `make disconnect`. They need the
+   operator's terminal and refuse without one.
+
+## Without asking
+
+- Read-only AWS calls through the agent profile. The role denies data reads;
+  an `AccessDenied` is an answer, not something to work around.
+- Reading this repo and `source/<target>/`.
+- `make check`, `make test`.
+
+## Only after the operator's "yes"
+
+- Any write to an estate. Present it as a proposal with the exact command, then stop.
+- A commit or push. Show the file list and the diff first.
+- Installing anything on the operator's machine.
+
+## Changing the harness
+
+1. `/spec <task>` writes `specs/<slug>/spec.md` and `checklist.md`. Wait for "yes".
+2. Implement what the spec lists, nothing else.
+3. `make test` passes.
+4. `/critic <slug>` writes `specs/<slug>/verification.md`. Commit only with zero FAIL.
+5. `git add <path>` for each file; never `git add -A` or `git add .`.
+
+## Identifiers
+
+Tracked files contain none of: account IDs, ARNs, hostnames, domains, IPs,
+resource names, instance IDs, ticket keys, personal names, real dates.
+A naming scheme or a real path with one segment changed counts too.
+
+| Need          | Use                         |
+|---------------|-----------------------------|
+| target name   | `northwind`                 |
+| account ID    | `123456789012`              |
+| date          | `2026-05-14`                |
+| domain        | `example.com`               |
+| IP address    | `192.0.2.0/24` (RFC 5737)   |
+
+Anything from a real estate goes under `source/` (symlink outside the repo,
+gitignored). Do not copy it into the tree, even temporarily.
+
+## Layout
+
+| Path                | What                                                            |
+|---------------------|-----------------------------------------------------------------|
+| `.claude/skills/`   | `/spec`, `/critic`                                              |
+| `tools/aws-role.py` | `make onboard / login / check / disconnect`                     |
+| `iam/`              | the read-only role (CloudFormation)                             |
+| `tests/`            | stdlib `unittest`, run by `make test`                           |
+| `specs/`            | one directory per harness change: spec, checklist, verification |
+| `source/`           | per-target data, outside git                                    |
+
+## Conventions
+
+- Repo content and commits in English.
+- Python 3.9+, standard library only.

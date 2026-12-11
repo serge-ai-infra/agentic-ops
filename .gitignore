@@ -21,7 +21,7 @@ source/
 .mcp.json
 
 # Working notes
-SPEC.md
+/SPEC.md
 
 # OS, editor, Python
 .DS_Store

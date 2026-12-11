@@ -1,0 +1,1364 @@
+#!/usr/bin/env python3
+"""Connect a target's AWS account to the harness through a read-only role.
+
+Operator, in a terminal:
+
+    make onboard                                                   # once per account; asks for the rest
+    make login      TARGET=northwind [ENV=sandbox] [DURATION=1h]   # daily
+    make disconnect TARGET=northwind [ENV=sandbox]
+
+Anyone, the agent included:
+
+    make check [TARGET=northwind]
+
+`onboard` (macOS only) asks for the target name and environment (or takes
+TARGET= / ENV=), installs Homebrew and the AWS CLI if missing, signs the
+operator in with `aws login` (console credentials in the browser, no access
+keys), finds or creates the role `agentic-ops-readonly` from
+iam/readonly-role.yaml, asks which regions to use, and writes the profiles:
+
+    agentic-ops-northwind-sandbox-admin      a new sign-in made by onboard (aws login)
+    agentic-ops-northwind-sandbox-operator   the operator user's sign-in, when the admin is root
+    agentic-ops-northwind-sandbox            the agent's: credential_process only
+
+An existing profile picked as the sign-in is used as is and never removed.
+Run again, `onboard` reconnects: it checks each piece and asks only where one
+is broken; REGIONS=a,b changes the regions.
+
+When the only sign-in is the root user (which AWS never lets take a role),
+`onboard` offers to create the IAM user `agentic-ops-operator` from
+iam/operator-user.yaml: no keys, rights only to `aws login` and to take the
+role. Its first console password is temporary and printed once.
+
+`login` opens a session window of DURATION (15m..12h, default 1h). AWS caps
+a role taken from an `aws login` sign-in at 1h, so the role is taken for at
+most 1h at a time; inside the window the agent's profile (`creds`) renews it
+through the operator's sign-in, without a browser. At the deadline `creds`
+refuses with "run make login"; so does a renewal whose sign-in has lapsed.
+Window and credentials: source/northwind/session-sandbox.json (mode 0600).
+
+`onboard`, `login` and `disconnect` refuse to run without a terminal, so the
+agent cannot sign itself in or extend its session.
+
+Account IDs, ARNs and profiles stay on this machine: ~/.aws/config and
+source/<target>/aws.json. `source` is a symlink to ~/.agentic-ops/source
+(override with AGENTIC_OPS_HOME).
+"""
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOURCE = os.path.join(REPO, "source")
+TEMPLATE = os.path.join(REPO, "iam", "readonly-role.yaml")
+OPERATOR_TEMPLATE = os.path.join(REPO, "iam", "operator-user.yaml")
+DATA_HOME = os.environ.get("AGENTIC_OPS_HOME", os.path.expanduser("~/.agentic-ops"))
+AWS_CONFIG = os.environ.get("AWS_CONFIG_FILE", os.path.expanduser("~/.aws/config"))
+STACK = ROLE = "agentic-ops-readonly"
+OPERATOR_STACK = OPERATOR_USER = "agentic-ops-operator"
+ROLE_SESSION = "agentic-ops"
+PROBE = "agentic-ops-probe-does-not-exist"
+BREW_INSTALL = 'curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh'
+MIN_DURATION, MAX_DURATION, DEFAULT_DURATION = 15 * 60, 12 * 3600, "1h"
+# AWS caps a role taken from an `aws login` or federated sign-in at 1h (role chaining),
+# so the role is taken for at most 1h at a time and renewed until the operator's deadline.
+MIN_ASSUME, MAX_ASSUME, RENEW_MARGIN = 15 * 60, 3600, 5 * 60
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+# --- pure helpers (unit-tested) ------------------------------------------------------
+
+def profile_name(target, env=None):
+    """agentic-ops-<target>[-<env>]: the agent's profile."""
+    for value in (target, env):
+        if value is not None and not NAME.match(value):
+            raise ValueError("'%s': use lowercase letters, digits and '-'" % value)
+    return "agentic-ops-%s%s" % (target, "-" + env if env else "")
+
+
+def operator_profile_name(target, env=None):
+    return profile_name(target, env) + "-operator"
+
+
+def admin_profile_name(target, env=None):
+    """A new sign-in; separate from the operator's, since a root sign-in needs both."""
+    return profile_name(target, env) + "-admin"
+
+
+def label(target, env=None):
+    return target + ("/" + env if env else "")
+
+
+def make_args(target, env=None):
+    return "TARGET=%s%s" % (target, " ENV=" + env if env else "")
+
+
+def parse_duration(text):
+    """'30m', '1h', '90m', '12h' -> seconds. Raises ValueError outside 15m..12h."""
+    m = re.match(r"^\s*(\d+)\s*([mh])\s*$", text or "")
+    if not m:
+        raise ValueError("DURATION '%s': use minutes or hours, e.g. 30m, 2h" % text)
+    seconds = int(m.group(1)) * (60 if m.group(2) == "m" else 3600)
+    if not MIN_DURATION <= seconds <= MAX_DURATION:
+        raise ValueError("DURATION '%s': must be between 15m and 12h" % text)
+    return seconds
+
+
+def valid_account(text):
+    return bool(re.match(r"^\d{12}$", text or ""))
+
+
+def merge_entry(state, entry):
+    """Replace the entry for the same env, or add it. Returns the new state."""
+    accounts = [a for a in state.get("accounts", []) if a.get("env") != entry.get("env")]
+    accounts.append(entry)
+    accounts.sort(key=lambda a: a.get("env") or "")
+    return dict(state, accounts=accounts)
+
+
+def find_entry(state, env):
+    for a in state.get("accounts", []):
+        if a.get("env") == env:
+            return a
+    return None
+
+
+def parse_time(text):
+    t = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def seconds_left(cache, now):
+    """Seconds until the session window (the operator's deadline) ends; <= 0 when it has."""
+    return int((parse_time(cache["deadline"]) - now).total_seconds())
+
+
+def session_plan(cache, now):
+    """What credential_process should do: 'none', 'ended', 'serve', or ('renew', seconds)."""
+    if not cache or "deadline" not in cache:
+        return "none"
+    left = seconds_left(cache, now)
+    if left <= 0:
+        return "ended"
+    creds = cache.get("credentials")
+    if creds and (parse_time(creds["Expiration"]) - now).total_seconds() > RENEW_MARGIN:
+        return "serve"
+    return ("renew", max(MIN_ASSUME, min(MAX_ASSUME, left)))
+
+
+def renew_failed_message(target, env, why):
+    return "cannot renew the session for %s (%s): run make login %s" % (label(target, env), why,
+                                                                          make_args(target, env))
+
+
+def credential_output(cache, now, target, env=None):
+    """JSON for credential_process from a servable cache, or ValueError naming make login.
+    Expiration is the earlier of the credentials' own and the deadline, so the CLI asks again
+    at the deadline and gets a refusal."""
+    plan = session_plan(cache, now)
+    if plan == "none":
+        raise ValueError("no session for %s: run make login %s" % (label(target, env), make_args(target, env)))
+    if plan == "ended":
+        raise ValueError("session for %s ended at %s: run make login %s"
+                         % (label(target, env), cache["deadline"], make_args(target, env)))
+    if plan != "serve":
+        raise ValueError(renew_failed_message(target, env, "credentials not renewed"))
+    creds = cache["credentials"]
+    expiration = min(parse_time(creds["Expiration"]), parse_time(cache["deadline"]))
+    return json.dumps({"Version": 1, "AccessKeyId": creds["AccessKeyId"],
+                       "SecretAccessKey": creds["SecretAccessKey"], "SessionToken": creds["SessionToken"],
+                       "Expiration": expiration.isoformat()})
+
+
+def human(seconds):
+    if seconds <= 0:
+        return "expired"
+    h, m = divmod(seconds // 60, 60)
+    return "%dh%02dm" % (h, m) if h else "%dm" % m
+
+
+def profile_section(text, name):
+    """Lines of the [profile <name>] section, without the header; '' when absent."""
+    out, inside = [], False
+    for line in text.splitlines():
+        header = re.match(r"^\s*\[([^\]]+)\]", line)
+        if header:
+            inside = header.group(1).strip() in ("profile " + name, name)
+        elif inside and line.strip():
+            out.append(line.strip())
+    return "\n".join(out)
+
+
+def remove_profile_text(text, name):
+    """~/.aws/config without the [profile <name>] section."""
+    out, skip = [], False
+    for line in text.splitlines(True):
+        header = re.match(r"^\s*\[([^\]]+)\]", line)
+        if header:
+            skip = header.group(1).strip() in ("profile " + name, name)
+        if not skip:
+            out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "".join(out))
+
+
+def same_template(deployed, local):
+    """A deployed TemplateBody (string, or parsed if the CLI returned JSON) equals the local file,
+    ignoring trailing whitespace."""
+    if not isinstance(deployed, str):
+        return False  # a parsed body means a different format than our YAML: treat as changed
+    norm = lambda t: "\n".join(l.rstrip() for l in t.strip().splitlines())
+    return norm(deployed) == norm(local)
+
+
+def is_root(arn):
+    """The root user signs in fine but AWS never lets it take a role."""
+    return arn.endswith(":root")
+
+
+def temp_password(length=24):
+    """Satisfies the default IAM password policy and most custom ones: every character class."""
+    import secrets
+    import string
+    classes = (string.ascii_uppercase, string.ascii_lowercase, string.digits, "!@#$%^&*()-_=+")
+    while True:
+        pw = "".join(secrets.choice("".join(classes)) for _ in range(length))
+        if all(any(c in cls for c in pw) for cls in classes):
+            return pw
+
+
+def denied(err):
+    return any(s in str(err) for s in ("AccessDenied", "UnauthorizedOperation", "not authorized",
+                                       "explicit deny"))
+
+
+# --- I/O -----------------------------------------------------------------------------
+
+def die(msg):
+    print("ERROR: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+BACK = -1
+
+
+def select(prompt, options, default=0, back=False):
+    """Arrow-key menu (up/down or j/k, Enter; digits jump; q, Ctrl-C, Ctrl-D stop). Returns the chosen index,
+    or BACK on Esc / left arrow / Backspace when back=True."""
+    import termios
+    import tty
+    fd, n, i = sys.stdin.fileno(), len(options), default
+
+    def draw(first):
+        if not first:
+            sys.stdout.write("\x1b[%dA" % n)
+        for k, text in enumerate(options):
+            mark = "\x1b[1m> " if k == i else "  "
+            sys.stdout.write("\r\x1b[K%s%s\x1b[0m\n" % (mark, text))
+        sys.stdout.flush()
+
+    say(prompt + ("  (arrows, Enter; Esc or \u2190 back)" if back else "  (arrows, Enter)"))
+    drop_typeahead()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\x1b[?25l")
+        draw(True)
+        while True:
+            key = os.read(fd, 3).decode(errors="ignore")
+            if key in ("\r", "\n"):
+                return i
+            if key in ("\x1b[A", "k"):
+                i = (i - 1) % n
+            elif key in ("\x1b[B", "j"):
+                i = (i + 1) % n
+            elif key.isdigit() and 1 <= int(key) <= n:
+                i = int(key) - 1
+            elif key in ("q", "\x03"):
+                raise KeyboardInterrupt
+            elif key == "\x04":  # Ctrl-D: same as at a typed question
+                raise EOFError
+            elif back and key in ("\x1b", "\x1b[D", "h", "\x7f"):
+                return BACK
+            draw(False)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        sys.stdout.write("\x1b[?25h")
+        sys.stdout.flush()
+
+
+def profile_kinds():
+    """profile -> 'aws login' / 'sso' / 'role' / 'keys' / '', read from the local config files."""
+    import configparser
+    kinds = {}
+    cfg = configparser.RawConfigParser()
+    cfg.read([AWS_CONFIG])
+    for section in cfg.sections():
+        name = section[len("profile "):] if section.startswith("profile ") else section
+        keys = cfg[section]
+        kinds[name] = ("aws login" if "login_session" in keys else
+                       "sso" if "sso_session" in keys or "sso_start_url" in keys else
+                       "role" if "role_arn" in keys else
+                       "credential_process" if "credential_process" in keys else "")
+    creds = configparser.RawConfigParser()
+    creds.read([os.environ.get("AWS_SHARED_CREDENTIALS_FILE", os.path.expanduser("~/.aws/credentials"))])
+    for name in creds.sections():
+        if "aws_access_key_id" in creds[name] and not kinds.get(name):
+            kinds[name] = "keys"
+    return kinds
+
+
+def drop_typeahead():
+    """Forget keys pressed while a check ran: a stray Enter must not answer the next question."""
+    try:
+        import termios
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (ImportError, OSError, ValueError):
+        pass  # not a terminal (tests, pipes)
+
+
+def ask(prompt, default=""):
+    drop_typeahead()
+    answer = input("%s%s: " % (prompt, " [%s]" % default if default else "")).strip()
+    return answer or default
+
+
+def confirm(prompt):
+    return ask(prompt + " Type 'yes' to go on").lower() == "yes"
+
+
+def ask_until(prompt, default, problem):
+    """Ask again until problem(answer) is None; a typo never ends the run."""
+    while True:
+        answer = ask(prompt, default)
+        why = problem(answer)
+        if why is None:
+            return answer
+        say("  %s; try again (Ctrl-C to stop)." % why)
+
+
+def name_problem(value, required=True):
+    if not value:
+        return "a name is needed" if required else None
+    try:
+        profile_name(value)
+        return None
+    except ValueError as e:
+        return str(e)
+
+
+def need_tty(command):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        die("'make %s' signs in or changes the account, so it runs only in a terminal, "
+            "by the operator." % command)
+
+
+def aws(*args, capture=True):
+    env = dict(os.environ, AWS_PAGER="")
+    if not capture:
+        return subprocess.call(["aws"] + list(args), env=env)
+    out = subprocess.run(["aws"] + list(args), capture_output=True, text=True, env=env)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or "aws %s failed" % args[0])
+    return out.stdout.strip()
+
+
+def last_line(err):
+    lines = [l for l in str(err).splitlines() if l.strip()]
+    return lines[-1].strip() if lines else str(err)
+
+
+def target_dir(target):
+    return os.path.join(SOURCE, target)
+
+
+def state_path(target):
+    return os.path.join(target_dir(target), "aws.json")
+
+
+def cache_path(target, env=None):
+    return os.path.join(target_dir(target), "session%s.json" % ("-" + env if env else ""))
+
+
+def load_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def save_state(target, state):
+    os.makedirs(target_dir(target), exist_ok=True)
+    with open(state_path(target), "w") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+
+
+def write_private(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def ensure_source():
+    if os.path.lexists(SOURCE):
+        return
+    real = os.path.join(DATA_HOME, "source")
+    os.makedirs(real, exist_ok=True)
+    os.symlink(real, SOURCE)
+    say("OK: source -> %s (per-target data lives outside the repo)" % real)
+
+
+def remove_profile(name):
+    try:
+        with open(AWS_CONFIG) as f:
+            text = f.read()
+    except FileNotFoundError:
+        return
+    new = remove_profile_text(text, name)
+    if new != text:
+        with open(AWS_CONFIG, "w") as f:
+            f.write(new)
+
+
+def orphan_profiles(profiles, entries):
+    """Our profiles (agentic-ops-*) that no saved entry names: left by an interrupted onboard."""
+    used = {e.get(k) for e in entries for k in ("profile", "operator_profile", "admin_profile")}
+    return sorted(p for p in profiles if p.startswith("agentic-ops-") and p not in used)
+
+
+def clean_orphans():
+    """Offer to remove profiles an interrupted onboard left behind. Reads the config files,
+    so it works before the AWS CLI is installed."""
+    if not os.path.isdir(SOURCE):
+        # Fresh clone or moved repo: the entries are not linked yet, so "unused" means nothing.
+        return
+    entries = [e for t in all_targets() for e in (load_json(state_path(t)) or {}).get("accounts", [])]
+    orphans = orphan_profiles(profile_kinds(), entries)
+    if not orphans:
+        return
+    say("Profiles from an unfinished onboard (no connection uses them):")
+    for name in orphans:
+        say("  " + name)
+    if not confirm("Sign them out and remove them from %s?" % AWS_CONFIG):
+        say("Kept.")
+        return
+    for name in orphans:
+        if shutil.which("aws"):
+            try:
+                aws("logout", "--profile", name)
+            except RuntimeError:
+                pass  # not an aws login profile, or already signed out
+        remove_profile(name)
+    say("OK  removed %d profile%s" % (len(orphans), "" if len(orphans) == 1 else "s"))
+
+
+def list_profiles():
+    try:
+        return [p for p in aws("configure", "list-profiles").splitlines() if p]
+    except RuntimeError:
+        return []
+
+
+def identity(profile):
+    return json.loads(aws("sts", "get-caller-identity", "--profile", profile, "--output", "json"))
+
+
+def all_targets():
+    if not os.path.isdir(SOURCE):
+        return []
+    return sorted(t for t in os.listdir(SOURCE) if os.path.isfile(state_path(t)))
+
+
+def require_entry(target, env):
+    entry = find_entry(load_json(state_path(target)) or {}, env)
+    if not entry:
+        die("%s is not connected: run make onboard %s" % (label(target, env), make_args(target, env)))
+    return entry
+
+
+# --- onboard steps -------------------------------------------------------------------
+
+def check_platform():
+    if sys.platform != "darwin":
+        die("make onboard supports macOS only for now.")
+    if sys.version_info < (3, 9):
+        die("Python 3.9+ is needed (found %s)." % sys.version.split()[0])
+    say("OK  macOS, Python %s" % sys.version.split()[0])
+
+
+def brew_path():
+    return shutil.which("brew") or next((p for p in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
+                                         if os.path.exists(p)), None)
+
+
+def supports_login():
+    out = subprocess.run(["aws", "login", "help"], capture_output=True, text=True,
+                         env=dict(os.environ, AWS_PAGER="", PAGER="cat", MANPAGER="cat"))
+    return out.returncode == 0
+
+
+def ensure_tools():
+    brew = brew_path()
+    if not brew:
+        if not confirm("Homebrew is missing; it installs the AWS CLI. Install Homebrew now?"):
+            die("stopped. Install Homebrew (https://brew.sh) and run make onboard again.")
+        if subprocess.call(["/bin/bash", "-c", "$(%s)" % BREW_INSTALL]) != 0:
+            die("Homebrew install failed; see the output above.")
+        brew = brew_path() or die("Homebrew installed but not found; open a new terminal and rerun.")
+    os.environ["PATH"] = os.path.dirname(brew) + os.pathsep + os.environ.get("PATH", "")
+    say("OK  Homebrew %s" % brew)
+
+    if not shutil.which("aws"):
+        if not confirm("AWS CLI is missing. Install it with 'brew install awscli'?"):
+            die("stopped, AWS CLI is needed.")
+        if subprocess.call([brew, "install", "awscli"]) != 0:
+            die("brew install awscli failed.")
+    if not supports_login():
+        from_brew = subprocess.call([brew, "list", "awscli"], stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL) == 0
+        if not from_brew:
+            die("this AWS CLI (%s, %s) has no 'aws login'. Upgrade it the way it was installed, "
+                "or remove it and rerun." % (aws("--version"), shutil.which("aws")))
+        if not confirm("AWS CLI is too old for 'aws login'. Upgrade with 'brew upgrade awscli'?"):
+            die("stopped, 'aws login' is needed.")
+        if subprocess.call([brew, "upgrade", "awscli"]) != 0 or not supports_login():
+            die("upgrade did not bring 'aws login'.")
+    say("OK  %s" % aws("--version").split()[0])
+
+
+REFRESH = {"sso": ["sso", "login"], "aws login": ["login"]}
+
+
+def probe_status(returncode, stdout, stderr):
+    """Result of `aws sts get-caller-identity` -> (ok, short text for the menu)."""
+    if returncode == 0:
+        try:
+            who = json.loads(stdout)
+            return True, "%s  %s" % (who["Account"], who["Arn"].split(":", 5)[-1])
+        except (ValueError, KeyError):
+            return False, "unreadable answer"
+    for needle, text in (("InvalidClientTokenId", "invalid keys"),
+                         ("SignatureDoesNotMatch", "invalid keys"),
+                         ("ExpiredToken", "signed out"), ("expired", "signed out"),
+                         ("Token has expired", "signed out"), ("sso", "signed out"),
+                         ("login", "signed out"),
+                         ("Unable to locate credentials", "no credentials"),
+                         ("MFA", "needs MFA")):
+        if needle in stderr:
+            return False, text
+    return False, "error"
+
+
+def probe(profile):
+    """Harmless sign-in test: GetCallerIdentity needs no permission and reads nothing.
+    No stdin, so a profile that would prompt (MFA, keychain) fails instead of waiting."""
+    try:
+        out = subprocess.run(["aws", "sts", "get-caller-identity", "--profile", profile, "--output", "json"],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20,
+                             # STS answers the same in any region; a profile without one still probes.
+                             env=dict(os.environ, AWS_PAGER="",
+                                      AWS_DEFAULT_REGION=os.environ.get("AWS_DEFAULT_REGION", "us-east-1")))
+        return probe_status(out.returncode, out.stdout, out.stderr)
+    except subprocess.TimeoutExpired:
+        return False, "no answer"
+
+
+def pick_profile(others, previous):
+    """Existing profile chosen from a probed list; None = back. Returns (profile, identity)."""
+    kinds = profile_kinds()
+    say("\nChecking %d profiles (sts get-caller-identity, reads nothing)..." % len(others))
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        status = dict(zip(others, pool.map(probe, others)))
+    width = max(len(p) for p in others)
+    cursor = others.index(previous) if previous in others else 0
+    while True:
+        rows = ["%-*s  %-9s %s %s" % (width, p, kinds.get(p, ""),
+                                      "\u2713" if status[p][0] else "\u2717", status[p][1]) for p in others]
+        say()
+        i = select("Profile:", rows, cursor, back=True)
+        if i == BACK:
+            return None, None
+        cursor, profile = i, others[i]
+        if status[profile][0]:
+            return profile, identity(profile)
+        refresh = REFRESH.get(kinds.get(profile))
+        if refresh and confirm("%s is %s. Run 'aws %s --profile %s'?"
+                               % (profile, status[profile][1], " ".join(refresh), profile)):
+            aws(*refresh, "--profile", profile, capture=False)
+            status[profile] = probe(profile)
+            if status[profile][0]:
+                return profile, identity(profile)
+        say("%s cannot sign in (%s). Fix it outside (e.g. aws configure --profile %s) or pick another."
+            % (profile, status[profile][1], profile))
+
+
+def sign_in(target, env, previous):
+    """Returns (operator_profile, created_by_us, account, region)."""
+    ours = admin_profile_name(target, env)
+    others = [p for p in list_profiles() if p != ours and not p.startswith("agentic-ops-")]
+    last = (previous or {}).get("admin_profile") or (previous or {}).get("operator_profile")
+    how = 1 if last in others else 0
+    typed = dict(previous or {})  # a retry offers what was typed last
+    while True:
+        if others:
+            say()
+            how = select("How do you sign in to %s's AWS account?" % label(target, env),
+                         ["New sign-in: enter account ID and region, approve in the browser",
+                          "Existing AWS CLI profile on this Mac (%d found)" % len(others)], how)
+        if how == 0:
+            got = new_sign_in(ours, typed)
+            if got:
+                return got
+            say("Try again (Ctrl-C to stop).")
+            continue
+        profile, who = pick_profile(others, last)
+        if profile:
+            region = ""
+            try:
+                region = aws("configure", "get", "region", "--profile", profile)
+            except RuntimeError:
+                pass
+            region = region or ask("Home region", "us-east-1")
+            say("OK  signed in as %s" % who["Arn"])
+            return profile, False, who["Account"], region
+
+
+def new_sign_in(ours, previous):
+    """aws login into a fresh profile; records what was typed in previous for a retry.
+    Returns (profile, True, account, region), or None after a
+    failure, with the half-made profile removed so nothing is left behind."""
+    account = ask_until("Account ID (12 digits)", (previous or {}).get("account", ""),
+                        lambda v: None if valid_account(v) else "'%s' is not a 12-digit account ID" % v)
+    region = ask("Home region", (previous or {}).get("region", "us-east-1"))
+    previous.update(account=account, region=region)
+    say("\nSign in to the console first if you are not already:")
+    say("  https://%s.signin.aws.amazon.com/console" % account)
+    say("A browser opens next; approve the CLI sign-in there.\n")
+    aws("configure", "set", "region", region, "--profile", ours)
+    problem = None
+    if aws("login", "--profile", ours, capture=False) != 0:
+        problem = "aws login failed"
+    else:
+        try:
+            who = identity(ours)
+            if who["Account"] != account:
+                problem = ("the browser is signed in to account %s, not %s; sign out there "
+                           "(or use a private window) and try again" % (who["Account"], account))
+        except RuntimeError as e:
+            problem = "signed in, but the CLI cannot use it: %s" % last_line(e)
+    if problem:
+        say("%s." % problem)
+        try:
+            aws("logout", "--profile", ours)
+        except RuntimeError:
+            pass
+        remove_profile(ours)
+        return None
+    say("OK  signed in as %s" % who["Arn"])
+    return ours, True, account, region
+
+
+def ensure_role(operator, account, region):
+    arn = "arn:aws:iam::%s:role/%s" % (account, ROLE)
+    while True:
+        try:
+            aws("iam", "get-role", "--role-name", ROLE, "--profile", operator)
+            say("OK  role %s exists" % ROLE)
+            return arn
+        except RuntimeError as e:
+            missing = "NoSuchEntity" in str(e)
+            if not missing and not denied(e):
+                die("cannot look up the role: %s" % last_line(e))
+        if missing:
+            say("\nRole %s is not in account %s. It would be created from %s:" % (ROLE, account, TEMPLATE))
+            say("  allows Describe/List/Get of infrastructure metadata, denies data reads;")
+            say("  any principal in this account allowed sts:AssumeRole on it may take it; sessions up to 12h.")
+            if confirm("Create it (CloudFormation stack %s in %s)?" % (STACK, region)):
+                if aws("cloudformation", "deploy", "--stack-name", STACK, "--template-file", TEMPLATE,
+                       "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset",
+                       "--profile", operator, "--region", region, capture=False) == 0:
+                    continue
+                say("Deploy failed (likely no IAM rights).")
+        else:
+            say("\nThis sign-in may not read IAM, so whether the role exists is unknown.")
+        say("Ask the account's admin to run, then press Enter here:")
+        say("  aws cloudformation deploy --stack-name %s --template-file iam/readonly-role.yaml \\" % STACK)
+        say("      --capabilities CAPABILITY_NAMED_IAM --region %s" % region)
+        if ask("Enter when done, 'q' to stop") == "q":
+            die("stopped; rerun make onboard when the role exists.")
+        if not missing:
+            # Cannot see IAM: trust that the role is there; login proves it.
+            return arn
+
+
+def region_has_resources(operator, region):
+    try:
+        return int(aws("ec2", "describe-vpcs", "--filters", "Name=is-default,Values=false",
+                       "--query", "length(Vpcs)", "--output", "text",
+                       "--profile", operator, "--region", region)) > 0
+    except (RuntimeError, ValueError):
+        return False
+
+
+def split_regions(text):
+    return [r.strip() for r in text.split(",") if r.strip()]
+
+
+def regions_problem(text, enabled):
+    regions = split_regions(text)
+    if not regions:
+        return "give at least one region"
+    unknown = [r for r in regions if r not in enabled]
+    return "not enabled in this account: %s" % ", ".join(unknown) if unknown else None
+
+
+def choose_regions(operator, home, previous, wanted=None):
+    try:
+        enabled = aws("ec2", "describe-regions", "--query", "Regions[].RegionName", "--output", "text",
+                      "--profile", operator, "--region", home).split()
+    except RuntimeError as e:
+        say("Cannot list regions (%s); using %s." % (last_line(e), home))
+        enabled = [home]
+    say("\nLooking for non-default VPCs in %d regions..." % len(enabled))
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        found = [r for r, hit in zip(enabled, pool.map(lambda r: region_has_resources(operator, r), enabled))
+                 if hit]
+    proposed = split_regions(wanted or "") or (previous or {}).get("regions") or found or [home]
+    regions = split_regions(ask_until("Regions to work in (comma-separated)", ",".join(proposed),
+                                      lambda v: regions_problem(v, enabled)))
+    say("OK  regions %s" % ", ".join(regions))
+    return regions
+
+
+def write_agent_profile(target, env, region, quiet=False):
+    name = profile_name(target, env)
+    # The PATH entry (e.g. /opt/homebrew/bin/python3) survives a Python upgrade; sys.executable may not.
+    python = shutil.which("python3") or sys.executable
+    command = '"%s" "%s" creds --target %s%s' % (python, os.path.abspath(__file__), target,
+                                                  " --env " + env if env else "")
+    remove_profile(name)  # nothing else may stay in it: no source_profile, no keys
+    aws("configure", "set", "credential_process", command, "--profile", name)
+    aws("configure", "set", "region", region, "--profile", name)
+    if not quiet:
+        say("OK  profile %s (credential_process only)" % name)
+
+
+# --- commands ------------------------------------------------------------------------
+
+def set_password(admin, user):
+    """Temporary console password; passed through a 0600 file, never on a command line."""
+    import tempfile
+    exists = True
+    try:
+        aws("iam", "get-login-profile", "--user-name", user, "--profile", admin)
+    except RuntimeError as e:
+        if "NoSuchEntity" not in str(e):
+            raise
+        exists = False
+    if exists and not confirm("%s already has a console password. Replace it with a new temporary one?" % user):
+        return None
+    pw = temp_password()
+    fd, path = tempfile.mkstemp(suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"UserName": user, "Password": pw, "PasswordResetRequired": True}, f)
+        aws("iam", "update-login-profile" if exists else "create-login-profile",
+            "--cli-input-json", "file://" + path, "--profile", admin)
+    finally:
+        os.remove(path)
+    return pw
+
+
+def ensure_operator(admin, account, region, target, env):
+    """Root cannot take roles: create a narrow IAM user and sign in as it.
+    Returns its profile, or None when the operator declines."""
+    name = operator_profile_name(target, env)
+    say("\nYou are signed in as the root user. AWS never lets root take a role, so the agent's")
+    say("session needs another sign-in. An IAM user %s would be created from %s:" % (OPERATOR_USER, OPERATOR_TEMPLATE))
+    say("  rights: sign in with aws login, take %s; no access keys; console password you set." % ROLE)
+    if not confirm("Create it (CloudFormation stack %s in %s)?" % (OPERATOR_STACK, region)):
+        return None
+    if aws("cloudformation", "deploy", "--stack-name", OPERATOR_STACK, "--template-file", OPERATOR_TEMPLATE,
+           "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset",
+           "--profile", admin, "--region", region, capture=False) != 0:
+        die("deploy failed; see the stack events in the CloudFormation console.")
+    return operator_sign_in(name, account, region, set_password(admin, OPERATOR_USER))
+
+
+def operator_sign_in(name, account, region, pw=None):
+    """Bind the operator profile to the operator user through aws login. Returns the profile."""
+    say("\nSign in to the console as %s:" % OPERATOR_USER)
+    say("  URL:       https://%s.signin.aws.amazon.com/console" % account)
+    say("  User:      %s" % OPERATOR_USER)
+    if pw:
+        say("  Password:  %s   (temporary, shown once; you choose your own at first sign-in)" % pw)
+    say("Sign out of the root session in the browser first, otherwise aws login picks root again.")
+    aws("configure", "set", "region", region, "--profile", name)
+    while True:
+        ask("Enter when signed in to the console as %s" % OPERATOR_USER)
+        if aws("login", "--profile", name, capture=False) == 0:
+            try:
+                arn = identity(name)["Arn"]
+            except RuntimeError as e:
+                arn = last_line(e)
+            if arn.endswith(":user/" + OPERATOR_USER):
+                say("OK  signed in as %s" % arn)
+                return name
+            say("Signed in as %s, not %s. Sign out in the browser and try again." % (arn, OPERATOR_USER))
+            aws("logout", "--profile", name, capture=False)
+        if ask("Try again? (Enter = yes, q = stop)") == "q":
+            die("stopped; rerun make onboard to continue.")
+
+
+def stack_regions(entry):
+    """Where the stacks may be, most likely first: entries made before stack_region was saved
+    only know their working regions."""
+    seen = []
+    for r in [entry.get("stack_region"), entry.get("region")] + (entry.get("regions") or []) + ["us-east-1"]:
+        if r and r not in seen:
+            seen.append(r)
+    return seen
+
+
+def find_stack(admin, stack, regions):
+    """Region holding a live stack, or None when none of them does."""
+    for region in regions:
+        try:
+            status = aws("cloudformation", "describe-stacks", "--stack-name", stack, "--query",
+                         "Stacks[0].StackStatus", "--output", "text", "--profile", admin, "--region", region)
+        except RuntimeError as e:
+            if "does not exist" in str(e):
+                continue
+            raise
+        if status != "DELETE_COMPLETE":
+            return region
+    return None
+
+
+def iam_exists(admin, kind, name):
+    """True / False for an IAM role or user; IAM is global, so this is the real answer."""
+    try:
+        aws("iam", "get-" + kind, "--%s-name" % kind, name, "--profile", admin)
+        return True
+    except RuntimeError as e:
+        if "NoSuchEntity" in str(e):
+            return False
+        raise
+
+
+def stack_state(admin, stack, template, region):
+    """'same' / 'changed' / 'absent' / 'unknown' for a stack against its local template."""
+    try:
+        body = json.loads(aws("cloudformation", "get-template", "--stack-name", stack, "--output", "json",
+                              "--profile", admin, "--region", region))["TemplateBody"]
+    except RuntimeError as e:
+        return "absent" if "does not exist" in str(e) else "unknown"
+    with open(template) as f:
+        return "same" if same_template(body, f.read()) else "changed"
+
+
+def update_stack(admin, stack, template, region, what):
+    """Show the change and redeploy on 'yes'. Returns the mark for the line."""
+    say("  %s: the deployed template differs from %s." % (what, os.path.relpath(template, REPO)))
+    if not confirm("  Update it (CloudFormation stack %s in %s)?" % (stack, region)):
+        return "\u2717", "outdated, kept"
+    if aws("cloudformation", "deploy", "--stack-name", stack, "--template-file", template,
+           "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset",
+           "--profile", admin, "--region", region, capture=False) != 0:
+        die("update failed; see the stack events in the CloudFormation console.")
+    return "\u21bb", "updated"
+
+
+def mark(ok, what, detail=""):
+    say("  %s %-34s %s" % (ok, what, detail))
+
+
+def reconnect(a, entry):
+    """Check each piece of an existing connection; ask only where one is broken.
+    Always returns True; a lost admin sign-in is replaced by another existing profile."""
+    account = entry["account"]
+    # Stacks live in the home region; entries from before stack_region was saved used regions[0].
+    guess = stack_regions(entry)
+    home = guess[0]
+    admin = entry.get("admin_profile") or entry["operator_profile"]
+    say("\nReconnect %s (account %s):" % (label(a.target, a.env), account))
+
+    ok, text = probe(admin)
+    if not ok:
+        refresh = REFRESH.get(profile_kinds().get(admin))
+        if refresh and entry.get("operator_user"):
+            say("In the browser, be signed in as the admin, not as %s: aws login binds the profile\n"
+                "to whoever the browser is signed in as (if it asks to overwrite, answer n)." % OPERATOR_USER)
+        if refresh and confirm("Admin profile %s is %s. Run 'aws %s --profile %s'?"
+                               % (admin, text, " ".join(refresh), admin)):
+            rc = aws(*refresh, "--profile", admin, capture=False)
+            ok, text = probe(admin)
+            if not ok:
+                text += " after 'aws %s' (exit %d)" % (" ".join(refresh), rc)
+    if ok and text.endswith("user/" + OPERATOR_USER):
+        ok, text = False, ("now signed in as the operator user, which cannot manage the stacks; "
+                           "sign out in the browser, sign in as the admin, run 'aws login --profile %s' "
+                           "and answer y to overwrite" % admin)
+    if not ok or not text.startswith(account):
+        # Keep the connection; only the admin sign-in changes, to an existing profile
+        # (a new one would need the whole sign-in flow; rerun after 'aws login' instead).
+        mark("\u2717", "admin profile " + admin, text)
+        others = [p for p in list_profiles() if not p.startswith("agentic-ops-")]
+        admin, who = pick_profile(others, admin) if others else (None, None)
+        if not admin:
+            die("no admin sign-in to %s; sign in outside (aws login --profile <name>) and rerun." % account)
+        if who["Account"] != account:
+            die("%s is account %s, not %s." % (admin, who["Account"], account))
+        if who["Arn"].endswith(":user/" + OPERATOR_USER):
+            die("%s is the operator user, which cannot manage the stacks; pick an admin sign-in." % admin)
+        # Someone else's profile now: disconnect must never sign it out or remove it.
+        entry = dict(entry, admin_profile=admin, admin_profile_created=False)
+    mark("\u2713", "admin profile " + admin, "signed in")
+    try:
+        home = find_stack(admin, STACK, guess) or home
+    except RuntimeError:
+        pass  # cannot read CloudFormation: keep the saved region
+
+    try:
+        aws("iam", "get-role", "--role-name", ROLE, "--profile", admin)
+        state = stack_state(admin, STACK, TEMPLATE, home)
+        if state == "changed":
+            m, d = update_stack(admin, STACK, TEMPLATE, home, "role")
+            mark(m, "role " + ROLE, d)
+        elif state == "same":
+            mark("\u2713", "role " + ROLE, "exists, template current")
+        else:
+            mark("?", "role " + ROLE, "exists; stack %s not readable, template not compared" % STACK)
+    except RuntimeError as e:
+        if "NoSuchEntity" in str(e):
+            mark("\u2717", "role " + ROLE, "missing")
+            ensure_role(admin, account, home)
+            mark("\u21bb", "role " + ROLE, "created")
+        else:
+            mark("?", "role " + ROLE, "cannot read IAM; make login will tell")
+
+    operator = entry["operator_profile"]
+    if entry.get("operator_user"):
+        if stack_state(admin, OPERATOR_STACK, OPERATOR_TEMPLATE, home) == "changed":
+            m, d = update_stack(admin, OPERATOR_STACK, OPERATOR_TEMPLATE, home, "operator user")
+            mark(m, "operator user rights", d)
+        ok, text = probe(operator)
+        if ok and text.endswith("user/" + OPERATOR_USER):
+            mark("\u2713", "operator " + OPERATOR_USER, "signed in")
+        else:
+            try:
+                aws("iam", "get-user", "--user-name", OPERATOR_USER, "--profile", admin)
+                exists = True
+            except RuntimeError as e:
+                # Cannot read IAM: assume the user is there; signing in proves it.
+                exists = "NoSuchEntity" not in str(e)
+            if not exists:
+                mark("\u2717", "operator " + OPERATOR_USER, "missing")
+                operator = ensure_operator(admin, account, home, a.target, a.env)
+            else:
+                mark("\u2717", "operator " + OPERATOR_USER, text)
+                forgot = select("Sign the operator in again:", [
+                    "With my password (browser)",
+                    "I forgot the password: set a new temporary one"]) == 1
+                pw = set_password(admin, OPERATOR_USER) if forgot else None
+                operator = operator_sign_in(operator, account, home, pw)
+            mark("\u21bb", "operator " + OPERATOR_USER, "signed in")
+    elif operator != admin:
+        ok, text = probe(operator)
+        if not ok:
+            mark("\u2717", "operator profile " + operator, text)
+            refresh = REFRESH.get(profile_kinds().get(operator))
+            if not refresh:
+                die("fix %s outside (e.g. aws configure --profile %s) and rerun." % (operator, operator))
+            aws(*refresh, "--profile", operator, capture=False)
+        mark("\u2713", "operator profile " + operator, "signed in")
+
+    saved = entry.get("regions") or [home]
+    try:
+        enabled = aws("ec2", "describe-regions", "--query", "Regions[].RegionName", "--output", "text",
+                      "--profile", admin, "--region", home).split()
+    except RuntimeError:
+        enabled = None  # cannot list: accept what is given
+    problem = (lambda v: regions_problem(v, enabled)) if enabled else \
+        (lambda v: None if split_regions(v) else "give at least one region")
+    wanted = getattr(a, "regions", None)
+    if wanted and not problem(wanted):
+        regions = split_regions(wanted)
+        mark("\u21bb" if regions != saved else "\u2713", "regions", ",".join(regions))
+    elif wanted or problem(",".join(saved)):
+        # REGIONS= has a typo, or a saved region is no longer enabled: only then ask.
+        mark("\u2717", "regions", problem(wanted or ",".join(saved)))
+        regions = split_regions(ask_until("  Regions (comma-separated)", ",".join(saved), problem))
+        mark("\u21bb", "regions", ",".join(regions))
+    else:
+        regions = saved
+        mark("\u2713", "regions", "%s  (to change: make onboard %s REGIONS=a,b)"
+             % (",".join(regions), make_args(a.target, a.env)))
+
+    try:
+        with open(AWS_CONFIG) as f:
+            before = f.read()
+    except FileNotFoundError:
+        before = ""
+    write_agent_profile(a.target, a.env, regions[0], quiet=True)
+    with open(AWS_CONFIG) as f:
+        name = profile_name(a.target, a.env)
+        changed = profile_section(f.read(), name) != profile_section(before, name)
+    mark("\u21bb" if changed else "\u2713", "agent profile " + profile_name(a.target, a.env),
+         "updated" if changed else "unchanged")
+
+    entry = dict(entry, operator_profile=operator, regions=regions, region=regions[0], stack_region=home)
+    save_state(a.target, merge_entry(load_json(state_path(a.target)) or {}, entry))
+    return True
+
+
+def ask_new_name(taken=()):
+    def problem(v):
+        if v in taken:
+            return "%s exists; to extend it pick 'Add an environment to %s'" % (v, v)
+        return name_problem(v)
+    return ask_until("Short name for your project, lowercase (e.g. northwind)", "", problem)
+
+
+def ask_env(target, taken, required=False):
+    hint = "e.g. sandbox, stage, prod" + ("" if required else "; Enter to skip")
+    def problem(v):
+        if v and v in taken:
+            return "%s is already connected; reconnect it from the list" % label(target, v)
+        return name_problem(v, required)
+    return ask_until("Environment of %s, if it has several AWS accounts (%s)" % (target, hint),
+                     "", problem) or None
+
+
+def ask_names(a):
+    """TARGET and ENV from the operator when not given on the command line."""
+    if a.target:
+        return
+    connected = [(t, e.get("env"), e.get("account", "")) for t in all_targets()
+                 for e in (load_json(state_path(t)) or {}).get("accounts", [])]
+    if not connected:
+        a.target = ask_new_name()
+        a.env = ask_env(a.target, [])
+        return
+    targets = sorted({t for t, _, _ in connected})
+    options = (["Reconnect %-16s check and repair (account %s)" % (label(t, e), acc)
+                for t, e, acc in connected]
+               + ["Add an environment to %s" % t for t in targets]
+               + ["New project"])
+    i = select("What to connect?", options, len(options) - 1)
+    if i < len(connected):
+        a.target, a.env = connected[i][0], connected[i][1]
+    elif i < len(connected) + len(targets):
+        a.target = targets[i - len(connected)]
+        a.env = ask_env(a.target, [e for t, e, _ in connected if t == a.target], required=True)
+    else:
+        a.target = ask_new_name(targets)
+        a.env = ask_env(a.target, [])
+
+
+def cmd_onboard(a):
+    need_tty("onboard")
+    clean_orphans()
+    ask_names(a)
+    check_platform()
+    ensure_tools()
+    ensure_source()
+    previous = find_entry(load_json(state_path(a.target)) or {}, a.env)
+    if previous and reconnect(a, previous):
+        return finish_onboard(a)
+    while True:
+        admin, admin_created, account, home = sign_in(a.target, a.env, previous)
+        role_arn = ensure_role(admin, account, home)
+        regions = choose_regions(admin, home, previous, a.regions)
+        if not is_root(identity(admin)["Arn"]):
+            operator, created, operator_user = admin, admin_created, False
+            break
+        operator = ensure_operator(admin, account, home, a.target, a.env)
+        if operator:
+            created, operator_user = True, True
+            break
+        say("\nThe agent cannot work through root. Pick a non-root sign-in (the role stays).")
+    write_agent_profile(a.target, a.env, regions[0])
+    entry = {"env": a.env, "account": account, "region": regions[0], "regions": regions, "stack_region": home,
+             "role_arn": role_arn, "profile": profile_name(a.target, a.env),
+             "operator_profile": operator, "operator_profile_created": created,
+             "operator_user": operator_user, "admin_profile": admin,
+             "admin_profile_created": admin_created and admin != operator}
+    save_state(a.target, merge_entry(load_json(state_path(a.target)) or {}, entry))
+    say("OK  saved %s" % state_path(a.target))
+    return finish_onboard(a)
+
+
+def finish_onboard(a):
+    a.duration = a.duration or DEFAULT_DURATION
+    a.exact = True  # check only what was just connected
+    cmd_login(a)
+    rc = cmd_check(a)
+    args = make_args(a.target, a.env)
+    say("\nNext:")
+    say("  make login %s DURATION=8h   daily; the agent works until the deadline (15m..12h)" % args)
+    say("  make check                    the agent may run it")
+    say("  make disconnect %s        remove this connection" % args)
+    return rc
+
+
+def cmd_login(a):
+    need_tty("login")
+    try:
+        seconds = parse_duration(a.duration or DEFAULT_DURATION)
+    except ValueError as e:
+        die(str(e))
+    entry = require_entry(a.target, a.env)
+    operator = entry["operator_profile"]
+    try:
+        who = identity(operator)
+    except RuntimeError:
+        if not entry.get("operator_profile_created"):
+            die("profile %s is signed out; refresh it the way you usually do and rerun." % operator)
+        say("Sign-in expired; a browser opens for aws login.")
+        if aws("login", "--profile", operator, capture=False) != 0:
+            die("aws login failed.")
+        who = identity(operator)
+    if is_root(who["Arn"]):
+        die("%s is the root user, which AWS never lets take a role. Run make onboard again: "
+            "it offers to create an operator user." % operator)
+    if who["Account"] != entry["account"]:
+        die("%s is signed in to account %s, expected %s." % (operator, who["Account"], entry["account"]))
+    deadline = now() + datetime.timedelta(seconds=seconds)
+    try:
+        creds = assume(operator, entry["role_arn"], min(MAX_ASSUME, max(MIN_ASSUME, seconds)))
+    except RuntimeError as e:
+        die("cannot take the role %s: %s" % (entry["role_arn"], last_line(e)))
+    write_private(cache_path(a.target, a.env), {
+        "deadline": deadline.replace(microsecond=0).isoformat(), "operator_profile": operator,
+        "role_arn": entry["role_arn"], "credentials": creds})
+    say("OK  session for %s until %s (%s); credentials renew hourly until then"
+        % (label(a.target, a.env), deadline.replace(microsecond=0).isoformat(), human(seconds)))
+    return 0
+
+
+def assume(operator, role_arn, seconds):
+    """Role credentials via the operator's sign-in. No stdin: an expired sign-in fails, never prompts."""
+    out = subprocess.run(["aws", "sts", "assume-role", "--role-arn", role_arn, "--role-session-name",
+                          ROLE_SESSION, "--duration-seconds", str(seconds), "--profile", operator,
+                          "--output", "json"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                         timeout=60, env=dict(os.environ, AWS_PAGER=""))
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or "assume-role failed")
+    return json.loads(out.stdout)["Credentials"]
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def cmd_creds(a):
+    """credential_process: serve, or renew inside the window, or refuse. Never signs in."""
+    import fcntl
+    path = cache_path(a.target, a.env)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # parallel CLI calls renew once
+            cache = load_json(path)
+            plan = session_plan(cache, now())
+            if isinstance(plan, tuple):
+                try:
+                    cache["credentials"] = assume(cache["operator_profile"], cache["role_arn"], plan[1])
+                except (RuntimeError, subprocess.TimeoutExpired) as e:
+                    raise ValueError(renew_failed_message(a.target, a.env, last_line(e)))
+                write_private(path, cache)
+            print(credential_output(cache, now(), a.target, a.env))
+        return 0
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
+
+def check_entry(target, entry):
+    env, profile = entry.get("env"), entry["profile"]
+    cache = load_json(cache_path(target, env))
+    left = seconds_left(cache, now()) if cache and "deadline" in cache else 0
+    say("%s (%s), session %s, regions %s:" % (label(target, env), profile,
+                                              human(left) + (" left" if left > 0 else ""),
+                                              ",".join(entry.get("regions", []))))
+    if left <= 0:
+        say("    FAIL  no live session: run make login %s" % make_args(target, env))
+        return 1
+    failed = 0
+
+    def report(ok, what, detail=""):
+        nonlocal failed
+        failed += not ok
+        say("    %s  %s%s" % ("OK  " if ok else "FAIL", what, ("  " + detail) if detail else ""))
+
+    try:
+        arn = aws("sts", "get-caller-identity", "--profile", profile, "--query", "Arn", "--output", "text")
+        report(":assumed-role/%s/" % ROLE in arn, "assumes the role", arn)
+    except RuntimeError as e:
+        report(False, "assumes the role", last_line(e))
+        return 1
+    region = entry.get("region") or "us-east-1"
+    try:
+        aws("ec2", "describe-vpcs", "--max-items", "1", "--profile", profile, "--region", region)
+        report(True, "can describe infrastructure")
+    except RuntimeError as e:
+        report(False, "can describe infrastructure", last_line(e))
+    # The explicit Deny is evaluated before the resource is looked up, so a name that does
+    # not exist still answers AccessDenied. Anything else means the guard is missing.
+    for what, call in (("cannot read secrets", ("secretsmanager", "get-secret-value", "--secret-id", PROBE)),
+                       ("cannot read task definitions",
+                        ("ecs", "describe-task-definition", "--task-definition", PROBE))):
+        try:
+            aws(*call, "--profile", profile, "--region", region)
+            report(False, what, "the call succeeded")
+        except RuntimeError as e:
+            report(denied(e), what, "" if denied(e) else last_line(e))
+    return 1 if failed else 0
+
+
+def cmd_check(a):
+    if not shutil.which("aws"):
+        die("AWS CLI not found: run make onboard.")
+    targets = [a.target] if a.target else all_targets()
+    if not targets:
+        die("no target connected yet: run make onboard TARGET=<name>.")
+    failed = 0
+    for t in targets:
+        entries = (load_json(state_path(t)) or {}).get("accounts", [])
+        if a.target and (a.env is not None or getattr(a, "exact", False)):
+            entries = [e for e in entries if e.get("env") == a.env]
+        if not entries:
+            say("%s: not connected (run make onboard %s)" % (t, make_args(t, a.env)))
+            failed += 1
+        for e in entries:
+            failed += check_entry(t, e)
+    return 1 if failed else 0
+
+
+def profiles_to_remove(entry):
+    """Sign-in profiles disconnect removes: only ones onboard made, and only agentic-ops-* names,
+    so a flag gone stale can never take the operator's own profile."""
+    names = []
+    for key, made in (("operator_profile", "operator_profile_created"), ("admin_profile", "admin_profile_created")):
+        name = entry.get(key)
+        if entry.get(made) and name and name.startswith("agentic-ops-") and name not in names:
+            names.append(name)
+    return names
+
+
+def delete_from_account(entry, admin):
+    """Delete the stacks where they really are, then ask IAM. Returns what is still there."""
+    regions = stack_regions(entry)
+    stacks = ([(OPERATOR_STACK, "user", OPERATOR_USER)] if entry.get("operator_user") else []) \
+        + [(STACK, "role", ROLE)]
+    left = []
+    try:
+        if entry.get("operator_user"):
+            try:  # created outside the stack, so the stack cannot delete the user while it exists
+                aws("iam", "delete-login-profile", "--user-name", OPERATOR_USER, "--profile", admin)
+            except RuntimeError as e:
+                if "NoSuchEntity" not in str(e):
+                    raise
+        for stack, kind, name in stacks:
+            region = find_stack(admin, stack, regions)
+            if region:
+                aws("cloudformation", "delete-stack", "--stack-name", stack, "--profile", admin, "--region", region)
+                aws("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack,
+                    "--profile", admin, "--region", region)
+            if iam_exists(admin, kind, name):
+                left.append("%s %s (stack %s %s)" % (kind, name, stack,
+                            "in " + region if region else "not found in " + ", ".join(regions)))
+    except RuntimeError as e:
+        left.append("unknown, the deletion stopped: %s" % last_line(e))
+    return left
+
+
+def cmd_disconnect(a):
+    need_tty("disconnect")
+    entry = require_entry(a.target, a.env)
+    operator, account = entry["operator_profile"], entry["account"]
+    sharing = [label(t, e.get("env")) for t in all_targets()
+               for e in (load_json(state_path(t)) or {}).get("accounts", [])
+               if e.get("account") == account and (t, e.get("env")) != (a.target, a.env)]
+    say("Disconnecting %s (account %s)." % (label(a.target, a.env), account))
+    if sharing:
+        say("Also using this account's role: %s. Deleting the role cuts them off." % ", ".join(sharing))
+    admin = entry.get("admin_profile") or operator
+    what = "role %s" % ROLE + (" and user %s" % OPERATOR_USER if entry.get("operator_user") else "")
+    if confirm("Delete %s from the account (with profile %s)?" % (what, admin)):
+        left = delete_from_account(entry, admin)
+        if left:
+            # Keep profiles and the entry: rerunning disconnect must still be possible.
+            die("still in account %s: %s. Nothing local was removed; fix it and rerun make disconnect %s."
+                % (account, "; ".join(left), make_args(a.target, a.env)))
+        say("OK  %s deleted (checked in IAM)" % what)
+    else:
+        say("Kept: %s." % what)
+    for name in profiles_to_remove(entry):
+        try:
+            aws("logout", "--profile", name)
+        except RuntimeError:
+            pass
+        remove_profile(name)
+    remove_profile(entry["profile"])
+    try:
+        os.remove(cache_path(a.target, a.env))
+    except FileNotFoundError:
+        pass
+    state = load_json(state_path(a.target)) or {}
+    state["accounts"] = [e for e in state.get("accounts", []) if e.get("env") != a.env]
+    if state["accounts"]:
+        save_state(a.target, state)
+    else:
+        os.remove(state_path(a.target))
+    say("OK  profiles, session and entry removed; %s keeps everything else." % target_dir(a.target))
+    return 0
+
+
+def main(argv):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    for name, func, need_target in (("onboard", cmd_onboard, False), ("login", cmd_login, True),
+                                    ("creds", cmd_creds, True), ("check", cmd_check, False),
+                                    ("disconnect", cmd_disconnect, True)):
+        s = sub.add_parser(name)
+        s.add_argument("--target", required=need_target, default=None)
+        s.add_argument("--env", default=None)
+        s.add_argument("--duration", default=None)
+        s.add_argument("--regions", default=None)
+        s.set_defaults(func=func)
+    a = p.parse_args(argv)
+    a.target = a.target or None
+    a.env = a.env or None
+    try:
+        if a.target:
+            profile_name(a.target, a.env)
+        return a.func(a)
+    except ValueError as e:
+        die(str(e))
+    except (KeyboardInterrupt, EOFError):
+        print("\nstopped.")
+        return 130
+    except RuntimeError as e:
+        die(last_line(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
