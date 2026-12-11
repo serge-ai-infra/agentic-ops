@@ -45,7 +45,8 @@ use, one piece at a time, each through the spec and verification loop above.
 | Read-only AWS access (`make onboard / login / check / disconnect`) | here |
 | `/spec` and `/critic` for changes to the harness   | here      |
 | Log access for the role (CloudWatch Logs, load balancer logs) | next |
-| Rules (evidence, AWS safety, Terraform)            | next      |
+| Rules: AWS safety                                  | here      |
+| Rules: evidence, Terraform                         | next      |
 | `/map`: inventory and semantics of a target        | next      |
 | `/investigate`: plan, evidence, report, and `/critic` on it | next |
 | A fictional estate with a full worked investigation | next     |
@@ -102,6 +103,7 @@ comes with `/investigate`.
 | Path                | What                                                          |
 |---------------------|---------------------------------------------------------------|
 | `CLAUDE.md`         | the agent's contract, loaded by Claude Code                   |
+| `rules/`            | portable norms: AWS safety                                    |
 | `.claude/skills/`   | `/spec`, `/critic`                                            |
 | `tools/aws-role.py` | `make onboard / login / check / disconnect`                   |
 | `iam/`              | the read-only role and the operator user (CloudFormation)     |

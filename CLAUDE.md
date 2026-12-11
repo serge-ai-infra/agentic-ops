@@ -12,6 +12,8 @@ is what the agent follows; `README.md` is for people.
    no credentials in environment variables.
 3. Never run `make onboard`, `make login`, `make disconnect`. They need the
    operator's terminal and refuse without one.
+4. Before working on an estate, read `rules/aws-safety.md`: what is
+   pre-authorised, what is a proposal, and what production changes.
 
 ## Without asking
 
@@ -56,6 +58,7 @@ gitignored). Do not copy it into the tree, even temporarily.
 
 | Path                | What                                                            |
 |---------------------|-----------------------------------------------------------------|
+| `rules/`            | portable norms every skill reads; nothing target-specific       |
 | `.claude/skills/`   | `/spec`, `/critic`                                              |
 | `tools/aws-role.py` | `make onboard / login / check / disconnect`                     |
 | `iam/`              | the read-only role (CloudFormation)                             |
