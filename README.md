@@ -116,3 +116,7 @@ redact.
 
 Python 3.9+, standard library only: a tool reached for during an incident
 should not be able to fail on dependency resolution.
+
+## License
+
+MIT, see `LICENSE`.

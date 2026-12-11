@@ -39,6 +39,7 @@ is what the agent follows; `README.md` is for people.
 Tracked files contain none of: account IDs, ARNs, hostnames, domains, IPs,
 resource names, instance IDs, ticket keys, personal names, real dates.
 A naming scheme or a real path with one segment changed counts too.
+The author's name in `LICENSE` is the one allowed personal name.
 
 | Need          | Use                         |
 |---------------|-----------------------------|
