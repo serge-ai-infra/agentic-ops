@@ -1,83 +1,58 @@
 # Operating rules — AWS and infrastructure
 
-The behavioural contract. Read by every skill, on every run.
+The behavioural contract. Read before any work on an estate.
 
-## Read-only by default
+## Reads are free, writes are proposals
 
-Investigation is a read-only activity. Reads that describe, list, get, show,
-tail or query are pre-authorised and need no approval — the gate has to stay
-rare to stay meaningful.
+Reads that describe, list, get, show, tail or query need no approval: a gate
+that asks about every read trains its operator to click through.
 
-Everything that changes state is a **proposal**, not an action: write it into
-the report, name the command, name the expected effect and the blast radius, and
-stop. A human decides. This holds even when the change is obviously correct,
-trivially reversible, or the operator has already approved a similar one — that
-approval covered that change, not the next one.
+Anything that changes state is a **proposal**: the command, its expected
+effect and its blast radius, written down; then stop. A human decides, every
+time. An approval covers that change, not the next similar one.
 
-If continuing the investigation genuinely requires a write, that is a finding.
-Stop and report it as a blocker rather than working around it.
+If the work cannot go on without a write, that is a finding: report it as a
+blocker, do not work around it.
 
 ## Production is a different category
 
-Not "the same rules, more care" — a different category:
-
-- Never apply to production without a plan a human has read in this session.
-- Never use auto-approve against production, including via a wrapper that hides
-  it. If the project's own tooling auto-approves production, say so as a finding.
-- A change touching a database or a load balancer requires a verified recovery
-  point beforehand, not the belief that one exists.
-- Announce expected downtime before, not after.
+- No apply without a plan a human has read in this session.
+- No auto-approve, including one hidden in a wrapper; a project's tooling
+  that auto-approves production is itself a finding.
+- A change to a database or a load balancer needs a verified recovery point
+  first, not the belief that one exists.
+- Expected downtime is announced before, not after.
 
 ## Terraform
 
-- Run it only the way the target project documents (its `make` target or
-  wrapper), never a bare invocation. Bare invocations resolve variables to their
-  defaults and produce a plan describing an environment nobody is targeting —
-  which reads as catastrophic drift and burns an hour before anyone notices.
-- Confirm which state the working directory is initialised against before
-  planning. Nothing warns you when a plan is computed against the wrong
-  environment's state.
-- Treat `plan` and `apply` as separately invoked steps. A single command that
-  does both has no decision point in it.
-- Never break a state lock without first checking for a live process holding it.
-- A plan that destroys or replaces anything in production stops the run. Report
-  it; do not apply it.
+- Only through the project's documented wrapper. A bare invocation falls back
+  to default variables and plans an environment nobody targets.
+- Confirm which state the directory is initialised against before planning.
+- `plan` and `apply` are separate steps; one command doing both has no
+  decision point.
+- Never break a state lock without checking for a live process holding it.
+- A plan that destroys or replaces anything in production stops the run.
 
-## Evidence, not narrative
+## Evidence and budget
 
-Collect the raw output and quote it. Do not paraphrase a log line into a
-conclusion and then reason from the paraphrase — the reasoning inherits the
-paraphrase's errors and the original is gone. Full contract in `evidence.md`.
+Quote raw output; never reason from a paraphrase. Full contract in
+`evidence.md`.
 
-## Declare the budget before spending it
+The plan names the sources it will touch, the rough cost, and what it will
+not look at. Growing the plan mid-run needs agreement.
 
-The investigation plan states which sources will be touched, roughly how much
-work that is, and what will deliberately not be looked at. Fanning out across
-every available source "to be safe" is how an investigation costs more than the
-incident. If the plan needs to grow mid-run, say so and get agreement.
+## Nothing target-specific in the tree
 
-## Nothing target-specific leaves the target
+Account IDs, hostnames, domains, ARNs, instance IDs, IPs, resource names,
+ticket keys and personal names belong under `source/`. This repository is
+public. Generalise the rule, discard the incident.
 
-Identifiers — account IDs, hostnames, domains, ARNs, instance IDs, IPs,
-resource names, ticket keys, personal names — belong under `source/`, never in
-`rules/`, `skills/`, `templates/` or `examples/`. This repository is public.
+An identifier need not be a name: a naming scheme, a path with one segment
+changed, an alert title, a variable name, a slug and a date reconstruct an
+estate for anyone who has seen it. The same holds for commit messages and for
+findings about a target's security posture.
 
-Generalise the rule, discard the instance: "never apply a database parameter
-change immediately in production" is portable and publishable; the incident that
-taught it is not.
-
-Two things are easy to miss. First, the identifier does not have to be a name:
-a resource naming scheme, a secret path with one segment swapped, an alert rule
-title, a Terraform variable, an incident slug and a date will reconstruct an
-estate for anyone who has seen it. Redacting the company name and keeping the
-rest is not anonymisation. Second, this applies to commit messages and to
-findings about the target's own security posture — "found an exposed credential
-in their repository" is exactly the sentence that must never appear here.
-
-The one exception is invented data: `examples/` carries a fictional estate,
-because a harness whose output cannot be read by anyone without access to a
-real one is not reviewable. Everything there is made up and every file says so
-in its first lines. The test is not "does this look like an identifier" but
-"could this identify anyone" — invented values cannot, provided they are not
-a thin recolouring of a real incident, and provided nothing about their shape
-(a secret path, a naming convention) is copied from one.
+The test is whether a line could identify anyone. Placeholders and invented
+values cannot, unless they are a thin recolouring of a real incident: new
+names on a real story still tell it. A fictional estate lives in `examples/`
+and says so in each file's first lines.

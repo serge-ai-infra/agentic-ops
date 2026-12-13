@@ -12,8 +12,9 @@ is what the agent follows; `README.md` is for people.
    no credentials in environment variables.
 3. Never run `make onboard`, `make login`, `make disconnect`. They need the
    operator's terminal and refuse without one.
-4. Before working on an estate, read `rules/aws-safety.md`: what is
-   pre-authorised, what is a proposal, and what production changes.
+4. Before working on an estate, read `rules/aws-safety.md` (what is
+   pre-authorised, what is a proposal, what production changes) and
+   `rules/evidence.md` (how every claim is labelled and checked).
 
 ## Without asking
 
