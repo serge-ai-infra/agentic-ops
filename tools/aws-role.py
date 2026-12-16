@@ -153,6 +153,13 @@ def session_plan(cache, now):
     return ("renew", max(MIN_ASSUME, min(MAX_ASSUME, left)))
 
 
+def session_opened_message(target, env, deadline, seconds):
+    """Hourly renewal is worth a word only when the window outlives one set of credentials."""
+    return "OK  session for %s until %s (%s)%s" % (
+        label(target, env), deadline.isoformat(), human(seconds),
+        "; credentials renew hourly until then" if seconds > MAX_ASSUME else "")
+
+
 def renew_failed_message(target, env, why):
     return "cannot renew the session for %s (%s): run make login %s" % (label(target, env), why,
                                                                           make_args(target, env))
@@ -1148,8 +1155,7 @@ def cmd_login(a):
     write_private(cache_path(a.target, a.env), {
         "deadline": deadline.replace(microsecond=0).isoformat(), "operator_profile": operator,
         "role_arn": entry["role_arn"], "credentials": creds})
-    say("OK  session for %s until %s (%s); credentials renew hourly until then"
-        % (label(a.target, a.env), deadline.replace(microsecond=0).isoformat(), human(seconds)))
+    say(session_opened_message(a.target, a.env, deadline.replace(microsecond=0), seconds))
     return 0
 
 
@@ -1191,16 +1197,22 @@ def cmd_creds(a):
         return 1
 
 
-def check_entry(target, entry):
+def session_left(target, entry):
+    cache = load_json(cache_path(target, entry.get("env")))
+    return seconds_left(cache, now()) if cache and "deadline" in cache else 0
+
+
+def check_entry(target, entry, closed_ok=False):
+    """Returns 1 when a check failed. closed_ok: no live session is reported, not failed."""
     env, profile = entry.get("env"), entry["profile"]
-    cache = load_json(cache_path(target, env))
-    left = seconds_left(cache, now()) if cache and "deadline" in cache else 0
+    left = session_left(target, entry)
     say("%s (%s), session %s, regions %s:" % (label(target, env), profile,
                                               human(left) + (" left" if left > 0 else ""),
                                               ",".join(entry.get("regions", []))))
     if left <= 0:
-        say("    FAIL  no live session: run make login %s" % make_args(target, env))
-        return 1
+        say("    %s  no live session: run make login %s" % ("SKIP" if closed_ok else "FAIL",
+                                                           make_args(target, env)))
+        return 0 if closed_ok else 1
     failed = 0
 
     def report(ok, what, detail=""):
@@ -1247,8 +1259,11 @@ def cmd_check(a):
         if not entries:
             say("%s: not connected (run make onboard %s)" % (t, make_args(t, a.env)))
             failed += 1
+        # TARGET without ENV names several environments; the operator opens the ones needed,
+        # so a closed one fails the check only when none of them is open.
+        closed_ok = bool(a.target) and any(session_left(t, e) > 0 for e in entries)
         for e in entries:
-            failed += check_entry(t, e)
+            failed += check_entry(t, e, closed_ok)
     return 1 if failed else 0
 
 

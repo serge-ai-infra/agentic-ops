@@ -1,10 +1,12 @@
 """Pure helpers of tools/aws-role.py: naming, state, durations, the session cache."""
 
+import argparse
 import datetime
 import importlib.util
 import json
 import os
 import unittest
+from unittest import mock
 
 PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "aws-role.py")
 spec = importlib.util.spec_from_file_location("aws_role", PATH)
@@ -335,6 +337,69 @@ class Orphans(unittest.TestCase):
 
     def test_nothing_connected_means_every_own_profile_is_left_over(self):
         self.assertEqual(r.orphan_profiles(["default", "agentic-ops-x-admin"], []), ["agentic-ops-x-admin"])
+
+
+class Check(unittest.TestCase):
+    """A closed environment fails the check only when nothing that was asked for is open."""
+
+    def run_check(self, open_envs, target="northwind", env=None, broken=()):
+        """Targets: northwind with no env and prod, other with no env. Returns (exit code, output)."""
+        entries = {"northwind": [None, "prod"], "other": [None]}
+        said = []
+
+        def fake_load(path):
+            t, name = path.split(os.sep)[-2:]
+            if name == "aws.json":
+                return {"accounts": [{"env": e, "profile": r.profile_name(t, e)} for e in entries[t]]}
+            is_open = any(path == r.cache_path(t, e) for t2, e in open_envs if t2 == t)
+            return dict(CACHE, deadline=("2026-05-14T17:00:00+00:00" if is_open
+                                         else "2026-05-14T08:00:00+00:00"))
+
+        def fake_aws(*args, capture=True):
+            if args[:2] in (("secretsmanager", "get-secret-value"), ("ecs", "describe-task-definition")):
+                raise RuntimeError("An error occurred (AccessDeniedException)")
+            if args[0] == "ec2" and args[args.index("--profile") + 1] in broken:
+                raise RuntimeError("An error occurred (UnauthorizedOperation)")
+            return "arn:aws:sts::123456789012:assumed-role/agentic-ops-readonly/agentic-ops"
+
+        with mock.patch.multiple(r, load_json=fake_load, aws=fake_aws, say=said.append, now=lambda: NOW,
+                                 all_targets=lambda: sorted(entries)), \
+                mock.patch.object(r.shutil, "which", return_value="aws"):
+            rc = r.cmd_check(argparse.Namespace(target=target, env=env))
+        return rc, "\n".join(said)
+
+    def test_closed_environment_is_skipped_when_another_is_open(self):
+        rc, out = self.run_check([("northwind", None)])
+        self.assertEqual(rc, 0)
+        self.assertIn("SKIP  no live session: run make login TARGET=northwind ENV=prod", out)
+        self.assertNotIn("FAIL", out)
+
+    def test_nothing_open_fails(self):
+        rc, out = self.run_check([])
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("FAIL  no live session"), 2)
+
+    def test_named_closed_environment_fails(self):
+        rc, out = self.run_check([("northwind", None)], env="prod")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  no live session: run make login TARGET=northwind ENV=prod", out)
+
+    def test_open_environment_with_a_problem_still_fails(self):
+        rc, out = self.run_check([("northwind", None)], broken=["agentic-ops-northwind"])
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  can describe infrastructure", out)
+
+    def test_without_target_every_closed_session_fails(self):
+        rc, out = self.run_check([("northwind", None), ("other", None)], target=None)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("SKIP", out)
+
+
+class SessionOpened(unittest.TestCase):
+    def test_renewal_is_mentioned_only_past_one_hour(self):
+        for seconds, renews in ((15 * 60, False), (3600, False), (2 * 3600, True)):
+            text = r.session_opened_message("northwind", None, NOW, seconds)
+            self.assertEqual("renew hourly" in text, renews, seconds)
 
 
 if __name__ == "__main__":
