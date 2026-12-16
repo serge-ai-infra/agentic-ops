@@ -65,6 +65,7 @@ gitignored). Do not copy it into the tree, even temporarily.
 | `iam/`              | the read-only role (CloudFormation)                             |
 | `tests/`            | stdlib `unittest`, run by `make test`                           |
 | `specs/`            | one directory per harness change: spec, checklist, verification |
+| `docs/`             | `install.md`: connecting an account, daily commands             |
 | `source/`           | per-target data, outside git                                    |
 
 ## Conventions
