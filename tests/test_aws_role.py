@@ -316,6 +316,78 @@ class Disconnect(unittest.TestCase):
         self.assertIn("not found", left[0])
 
 
+    def test_kept_role_says_how_to_delete_it_later(self):
+        entry = {"region": "eu-west-1", "stack_region": "us-east-1", "operator_user": True,
+                 "operator_profile": "agentic-ops-northwind-operator", "operator_profile_created": True,
+                 "admin_profile": "work"}
+        text = "\n".join(r.delete_later(entry, "work", []))
+        for stack in (r.STACK, r.OPERATOR_STACK):
+            self.assertIn("delete-stack --stack-name %s --profile work --region us-east-1" % stack, text)
+        self.assertLess(text.index("delete-login-profile"), text.index("delete-stack"))
+        # Shared with another connection: no command that would cut it off.
+        self.assertNotIn("delete-stack", "\n".join(r.delete_later(entry, "work", ["northwind/prod"])))
+        # disconnect removes this sign-in, so it is not offered as the profile to use.
+        own = dict(entry, admin_profile="agentic-ops-northwind-admin", admin_profile_created=True)
+        self.assertNotIn("northwind-admin", "\n".join(r.delete_later(own, "agentic-ops-northwind-admin", [])))
+
+
+class Operator(unittest.TestCase):
+    def ensure(self, state, exists, answer=True):
+        said, asked, calls = [], [], []
+        with mock.patch.multiple(r, stack_state=lambda *a: state, iam_exists=lambda *a: exists, say=said.append,
+                                 confirm=lambda q: asked.append(q) or answer, set_password=lambda *a: None,
+                                 aws=lambda *a, **k: calls.append(a) or 0,
+                                 operator_sign_in=lambda name, *a: name):
+            got = r.ensure_operator("admin", "123456789012", "us-east-1", "northwind", None)
+        return got, "\n".join(said), asked, calls
+
+    def test_existing_user_is_reused_without_a_deploy(self):
+        got, said, asked, calls = self.ensure("same", True)
+        self.assertEqual((got, asked, calls), ("agentic-ops-northwind-operator", [], []))
+        self.assertIn("already in this account", said)
+        self.assertNotIn("would be created", said)
+
+    def test_missing_or_changed_user_is_deployed_on_yes(self):
+        for state, word in (("absent", "Create"), ("changed", "Update")):
+            got, _, asked, calls = self.ensure(state, state == "changed")
+            self.assertTrue(asked[0].startswith(word), asked)
+            self.assertEqual(calls[0][:2], ("cloudformation", "deploy"))
+        self.assertEqual(self.ensure("absent", False, answer=False)[0], None)
+
+
+class Confirm(unittest.TestCase):
+    def confirm(self, *answers):
+        left, said = list(answers), []
+        with mock.patch.multiple(r, ask=lambda q: left.pop(0), say=said.append):
+            return r.confirm("Delete it?"), said, left
+
+    def test_yes_survives_invisible_characters(self):
+        for answer in ("yes", "YES", "yes\x1b[C", "\u200byes", "yes\x00"):
+            self.assertEqual(self.confirm(answer), (True, [], []), ascii(answer))
+
+    def test_no_and_enter_are_no(self):
+        for answer in ("no", "n", "No", ""):
+            self.assertEqual(self.confirm(answer), (False, [], []), answer)
+
+    def test_unclear_answer_is_asked_again_and_shown(self):
+        # The first letter is Cyrillic: it looks like yes and is not.
+        got, said, left = self.confirm("\u0443es", "y", "yes")
+        self.assertEqual((got, left), (True, []))
+        self.assertIn("\\u0443es", said[0])
+        self.assertEqual(len(said), 2)
+
+
+class Stopped(unittest.TestCase):
+    def test_interrupted_onboard_says_how_to_go_on(self):
+        for command, hint in (("onboard", True), ("login", False)):
+            with mock.patch.object(r, "cmd_" + command, side_effect=KeyboardInterrupt), \
+                    mock.patch("builtins.print") as out:
+                self.assertEqual(r.main([command, "--target", "northwind"]), 130)
+            text = out.call_args[0][0]
+            self.assertIn("stopped.", text)
+            self.assertEqual("make onboard TARGET=northwind" in text, hint)
+
+
 class Orphans(unittest.TestCase):
     def test_only_unused_agentic_ops_profiles(self):
         entries = [{"profile": "agentic-ops-northwind", "operator_profile": "agentic-ops-northwind-operator",

@@ -54,6 +54,7 @@ import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(REPO, "source")
@@ -340,8 +341,23 @@ def ask(prompt, default=""):
     return answer or default
 
 
+def plain(answer):
+    """The answer without escape sequences (arrow keys) and invisible characters."""
+    answer = re.sub(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|O[A-Z])", "", answer)
+    return "".join(c for c in answer if unicodedata.category(c)[0] != "C").strip().lower()
+
+
 def confirm(prompt):
-    return ask(prompt + " Type 'yes' to go on").lower() == "yes"
+    """Only 'yes' is a yes; 'no', 'n' and Enter are a no. Anything else is asked again: an
+    unreadable answer must not pass for a decision."""
+    while True:
+        raw = ask(prompt + " Type 'yes' to go on, Enter for no")
+        answer = plain(raw)
+        if answer == "yes":
+            return True
+        if not raw or answer in ("no", "n"):
+            return False
+        say("  Got %s, which is neither yes nor no; try again." % ascii(raw))
 
 
 def ask_until(prompt, default, problem):
@@ -797,9 +813,16 @@ def ensure_operator(admin, account, region, target, env):
     Returns its profile, or None when the operator declines."""
     name = operator_profile_name(target, env)
     say("\nYou are signed in as the root user. AWS never lets root take a role, so the agent's")
-    say("session needs another sign-in. An IAM user %s would be created from %s:" % (OPERATOR_USER, OPERATOR_TEMPLATE))
+    state = stack_state(admin, OPERATOR_STACK, OPERATOR_TEMPLATE, region)
+    if state == "same" and iam_exists(admin, "user", OPERATOR_USER):
+        say("session needs another sign-in: the IAM user %s, already in this account." % OPERATOR_USER)
+        return operator_sign_in(name, account, region, set_password(admin, OPERATOR_USER))
+    verb = "updated" if state == "changed" else "created"
+    say("session needs another sign-in. An IAM user %s would be %s from %s:"
+        % (OPERATOR_USER, verb, os.path.relpath(OPERATOR_TEMPLATE, REPO)))
     say("  rights: sign in with aws login, take %s; no access keys; console password you set." % ROLE)
-    if not confirm("Create it (CloudFormation stack %s in %s)?" % (OPERATOR_STACK, region)):
+    if not confirm("%s it (CloudFormation stack %s in %s)?"
+                   % ("Update" if state == "changed" else "Create", OPERATOR_STACK, region)):
         return None
     if aws("cloudformation", "deploy", "--stack-name", OPERATOR_STACK, "--template-file", OPERATOR_TEMPLATE,
            "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset",
@@ -1305,6 +1328,20 @@ def delete_from_account(entry, admin):
     return left
 
 
+def delete_later(entry, admin, sharing):
+    """What to tell an operator who keeps the role: once the entry is gone, disconnect cannot delete it."""
+    if sharing:
+        return ["  It can be deleted when the last connection goes: %s." % ", ".join(sharing)]
+    # A sign-in made by onboard is removed below, so its name would be a dead profile.
+    profile = "<admin profile>" if admin in profiles_to_remove(entry) else admin
+    tail = " --profile %s --region %s" % (profile, stack_regions(entry)[0])
+    lines = ["  This connection is forgotten now, so to delete them later run:"]
+    if entry.get("operator_user"):
+        lines += ["    aws iam delete-login-profile --user-name %s --profile %s" % (OPERATOR_USER, profile),
+                  "    aws cloudformation delete-stack --stack-name %s%s" % (OPERATOR_STACK, tail)]
+    return lines + ["    aws cloudformation delete-stack --stack-name %s%s" % (STACK, tail)]
+
+
 def cmd_disconnect(a):
     need_tty("disconnect")
     entry = require_entry(a.target, a.env)
@@ -1326,6 +1363,8 @@ def cmd_disconnect(a):
         say("OK  %s deleted (checked in IAM)" % what)
     else:
         say("Kept: %s." % what)
+        for line in delete_later(entry, admin, sharing):
+            say(line)
     for name in profiles_to_remove(entry):
         try:
             aws("logout", "--profile", name)
@@ -1369,7 +1408,8 @@ def main(argv):
     except ValueError as e:
         die(str(e))
     except (KeyboardInterrupt, EOFError):
-        print("\nstopped.")
+        print("\nstopped." + (" To go on, run make onboard %s again; what was created is reused."
+                              % make_args(a.target, a.env) if a.command == "onboard" and a.target else ""))
         return 130
     except RuntimeError as e:
         die(last_line(e))
