@@ -1,0 +1,25 @@
+# FICTIONAL. Nothing here was measured; see make-logs.py in examples/northwind.
+# $ grep -hE "WARN|ERROR|listening" cache/northwind/app/northwind-api-a.log
+api-1  | 2026-05-14T14:07:11.402Z WARN heap used 1491 MB, garbage collection took 2140 ms
+api-1  | 2026-05-14T14:07:39.905Z INFO api listening on 8080
+api-1  | 2026-05-14T14:18:25.402Z WARN heap used 1491 MB, garbage collection took 2140 ms
+api-1  | 2026-05-14T14:18:56.905Z INFO api listening on 8080
+api-1  | 2026-05-14T14:30:58.402Z WARN heap used 1491 MB, garbage collection took 2140 ms
+api-1  | 2026-05-14T14:31:24.905Z INFO api listening on 8080
+api-1  | 2026-05-14T14:40:05.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:05.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:06.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:06.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:07.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:07.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:08.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:08.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:09.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:09.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:40:10.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:43:08.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:43:08.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:43:09.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:43:09.540Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:43:10.040Z ERROR orders: catalogue service timed out, answering 502
+api-1  | 2026-05-14T14:43:10.540Z ERROR orders: catalogue service timed out, answering 502

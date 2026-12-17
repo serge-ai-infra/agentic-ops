@@ -19,8 +19,9 @@ exactly one file, and never touches the target or the code it checks.
 
 ## Mode
 
-- Argument is an investigation directory (`source/<target>/investigations/...`)
-  → **Report mode**.
+- Argument is an investigation directory (`source/<target>/investigations/...`,
+  or `examples/<name>/investigations/...`) → **Report mode**. An example has
+  its own `map/semantics.md` and no `targets.yaml` entry.
 - Argument is a spec slug → **Change mode**, with `specs/<slug>/`
   (harness) or `source/<target>/specs/<slug>/` (`--target`).
 - Empty → the most recently modified of either; say which was picked.

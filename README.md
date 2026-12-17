@@ -60,6 +60,10 @@ the tests did not cover. Those calls are now denied, and tests cover them.
 It took four rounds before the critic had no objections left to block the
 change. [All four reports](specs/aws-readonly-access/) are in the repository.
 
+For a whole investigation, from ticket to verdict, read
+[the example](examples/README.md). The company is fictional; the critic's run
+is real.
+
 ## Release plan
 
 | Release  | What it adds                                                            |

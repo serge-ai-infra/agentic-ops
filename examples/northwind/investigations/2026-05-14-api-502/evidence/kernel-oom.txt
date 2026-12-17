@@ -1,0 +1,7 @@
+# FICTIONAL. Nothing here was measured, and no script regenerates this file.
+# Run by the operator on northwind-api-a, 2026-05-14 15:20 UTC:
+#   journalctl -k -o short-iso --utc --since "2026-05-14 14:00" --until "2026-05-14 15:00" | grep "Killed process"
+# Three lines, all of them below. The journal lives on the instance and nowhere else.
+2026-05-14T14:07:19+0000 northwind-api-a kernel: Memory cgroup out of memory: Killed process 41207 (node) total-vm:2498112kB, anon-rss:1561344kB, file-rss:9216kB, shmem-rss:0kB, UID:1000 pgtables:3964kB oom_score_adj:0
+2026-05-14T14:18:33+0000 northwind-api-a kernel: Memory cgroup out of memory: Killed process 42655 (node) total-vm:2501440kB, anon-rss:1560832kB, file-rss:9344kB, shmem-rss:0kB, UID:1000 pgtables:3972kB oom_score_adj:0
+2026-05-14T14:31:06+0000 northwind-api-a kernel: Memory cgroup out of memory: Killed process 44018 (node) total-vm:2499328kB, anon-rss:1561088kB, file-rss:9088kB, shmem-rss:0kB, UID:1000 pgtables:3968kB oom_score_adj:0
