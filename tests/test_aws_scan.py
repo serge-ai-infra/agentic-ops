@@ -510,10 +510,65 @@ class Scan(unittest.TestCase):
         manifest, branch = self.scan(OneRegionRefuses(), dict(ENTRY, regions=[REGION, "eu-central-1"]))
         self.assertEqual(s.not_replacing(manifest["calls"]), "")
         self.assertNotIn("vpcs_listed", branch["regions"][REGION])
-        self.assertEqual(branch["regions"]["eu-central-1"], {"vpcs_listed": False, "vpcs": {}, "outside_vpcs": []})
+        self.assertEqual(branch["regions"]["eu-central-1"],
+                         {"vpcs_listed": False, "not_answered": sorted(c["id"] for c in s.CALLS),
+                          "vpcs": {}, "outside_vpcs": []})
         lines = s.summary(manifest, branch)
         self.assertIn("NOTE  VPCs were not listed in: eu-central-1", lines)
         self.assertIn("        vpcs_listed: false", read(os.path.join(self.out, "topology.yaml")).splitlines())
+
+    def test_the_map_names_the_kinds_it_never_collects(self):
+        kinds = ["functions", "network_interfaces", "network_acls",
+                 "transit_gateway_and_vpn_attachments", "flow_logs", "dhcp_options"]
+        _, full = self.scan()
+        self.assertEqual(full["meta"]["not_covered"]["kinds_not_collected"], kinds)
+        with mock.patch.dict(ANSWERS, clear=True):
+            _, empty = self.scan()
+        self.assertEqual(empty["meta"]["not_covered"]["kinds_not_collected"], kinds)
+        text = read(os.path.join(self.out, "topology.yaml"))
+        self.assertIn("only the kinds its four", text.splitlines()[2])
+        self.assertIn("some of what is left out, never all of it", text.splitlines()[3])
+        self.assertEqual(text.splitlines()[4], "target: northwind")
+        self.assertIn("        kinds_not_collected:", text.splitlines())
+
+    def refused_databases(self):
+        class OneRegionRefusesDatabases(Stub):
+            def __call__(self, args, env):
+                refused = args[0] == "rds" or args[:2] == ["ecs", "list-clusters"]
+                if refused and args[args.index("--region") + 1] == "eu-central-1":
+                    return 254, "", "An error occurred (AccessDenied) when calling the operation"
+                return super().__call__(args, env)
+        return self.scan(OneRegionRefusesDatabases(), dict(ENTRY, regions=[REGION, "eu-central-1"]))
+
+    def test_a_region_names_the_calls_that_gave_no_answer(self):
+        result = self.refused_databases()
+        manifest, branch = result
+        self.assertEqual(self.exit_code(result)[0], 0)
+        self.assertTrue(os.path.isdir(self.env_dir))
+        silent = sorted(c["id"] for c in manifest["calls"]
+                        if c["region"] == "eu-central-1" and c["status"] in ("denied", "skipped"))
+        self.assertEqual(silent, ["ecs.describe-services", "ecs.list-clusters", "ecs.list-services",
+                                  "rds.describe-db-clusters", "rds.describe-db-instances",
+                                  "rds.describe-db-subnet-groups"])
+        self.assertEqual({c["status"] for c in manifest["calls"] if c["id"] in silent and c["region"] != REGION},
+                         {"denied", "skipped"})
+        records = [{"id": "a", "region": "r", "status": "failed"}, {"id": "b", "region": "r", "status": "ok"},
+                   {"id": "c", "region": "r", "status": "skipped"}, {"id": "d", "region": "other", "status": "denied"}]
+        self.assertEqual(s.with_unanswered({"vpcs": {}}, records, "r"), {"not_answered": ["c"], "vpcs": {}})
+        region = branch["regions"]["eu-central-1"]
+        self.assertEqual(region["not_answered"], silent)
+        self.assertEqual(list(region)[:2], ["not_answered", "vpcs"])
+        self.assertIn("NOTE  some calls gave no answer, so what they feed is missing, not absent, in: eu-central-1",
+                      s.summary(manifest, branch))
+        self.assertIn("        not_answered:", read(os.path.join(self.out, "topology.yaml")).splitlines())
+
+    def test_a_region_where_every_call_answered_has_no_such_key(self):
+        manifest, branch = self.refused_databases()
+        self.assertNotIn("not_answered", branch["regions"][REGION])
+        manifest, branch = self.scan()
+        self.assertEqual([r for r in branch["regions"].values() if "not_answered" in r], [])
+        self.assertNotIn("not_answered", read(os.path.join(self.out, "topology.yaml")))
+        self.assertFalse([line for line in s.summary(manifest, branch) if "gave no answer" in line])
 
     def test_the_summary_says_ok_only_when_every_call_answered(self):
         def first(statuses):
@@ -536,6 +591,7 @@ class Scan(unittest.TestCase):
             "denied": ["ecs.list-clusters in " + REGION],
             "failed": ["rds.describe-db-clusters in " + REGION],
             "skipped": ["ecs.describe-services in " + REGION, "ecs.list-services in " + REGION],
+            "kinds_not_collected": s.NOT_COLLECTED,
             "unmapped_types": [{"type": "dynamodb:table", "count": 2}, {"type": "s3:bucket", "count": 1}]})
         self.assertNotIn("aws ecs list-clusters", " ".join(branch["meta"]["sources"]))
 

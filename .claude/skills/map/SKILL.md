@@ -47,9 +47,15 @@ evidence.
   that exists, stating its age.
 - `denied` calls → an answer, not an obstacle. They are in `not_covered`.
   A region marked `vpcs_listed: false` was not looked at: its empty `vpcs`
-  is not a zero.
+  is not a zero. A region with `not_answered` lists the calls that gave no
+  answer there: what those calls feed is missing, not absent, whether the
+  section is empty or only shorter (a listener with no `rules`, a
+  `data_stores` with no `databases`). An environment scanned before these
+  keys existed has neither: check its `not_covered.denied` instead.
 
-Then read `topology.yaml`, and each environment's `meta.not_covered`.
+Then read `topology.yaml`, and each environment's `meta.not_covered`. Its
+`kinds_not_collected` names some kinds no scan lists inside a VPC, not all of
+them: a section is complete for the kinds it shows and silent about the rest.
 
 ## 4. Candidates
 
@@ -72,6 +78,11 @@ Confirm both facts in `raw/<env>/<region>/<call>.json`, not only in
 that merely looks odd, with nothing in the API contradicting it, is not a
 candidate. Skip anything whose name already appears outside the block: the
 operator has dealt with it.
+
+A candidate about what can reach what is stated with its limit: network ACLs
+and functions are in `kinds_not_collected`, and that list is not complete, so
+the map shows routes and security group ingress and nothing else that admits
+or blocks.
 
 Each candidate, in this shape:
 
@@ -108,9 +119,10 @@ To the operator, in the chat, not into a file:
 - failed calls first, if any;
 - what was written, and when it was collected;
 - the candidates, most consequential first;
-- what was not covered: denied calls, unmapped resource types (a lower
-  bound: the tagging API sees only tagged resources), `outside_vpcs`, regions
-  not in the target's list, everything outside a VPC;
+- what was not covered: denied calls and each region's `not_answered`,
+  `kinds_not_collected`, unmapped resource types (a lower bound: the tagging
+  API sees only tagged resources), `outside_vpcs`, regions not in the
+  target's list, everything outside a VPC;
 - questions only a person can answer: which environment is live, what is
   legacy but load-bearing, who decides.
 

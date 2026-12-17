@@ -62,8 +62,14 @@ source/northwind/map/
 The scan maps what is attached to a VPC: subnets, routes, gateways, security
 groups, instances, scaling groups, container services, load balancers with
 their rules, databases, caches. It keeps structure and leaves out state, and
-lists what it did not cover. A `topology.yaml` you wrote by hand is never
-overwritten: the scan stops and names it. A scan in which a call failed, or
+lists what it did not cover. A VPC's sections hold only these kinds. Some of
+what the scan never collects there (functions, network interfaces, network
+ACLs) is named under `not_covered` as `kinds_not_collected`; that list is not
+complete. A region whose calls were denied or skipped lists them as
+`not_answered`: what they feed is missing there, not absent.
+
+A `topology.yaml` you wrote by hand is never overwritten: the scan stops and
+names it. A scan in which a call failed, or
 which could not list VPCs at all, replaces nothing either: the last clean map
 stays, and the incomplete one is kept in `raw/.<env>.failed/`.
 

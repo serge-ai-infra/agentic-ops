@@ -63,6 +63,19 @@ class MapSkill(unittest.TestCase):
         tools = re.search(r"(?m)^allowed-tools: (.*)$", self.skill).group(1)
         self.assertNotIn("Agent", tools)
 
+    def test_skill_reads_not_answered_and_kinds_not_collected(self):
+        scan = self.skill.split("## 3. Scan")[1].split("## 4. Candidates")[0]
+        self.assertIn("`not_answered`", scan)
+        self.assertIn("`kinds_not_collected`", scan)
+        candidates = self.skill.split("## 4. Candidates")[1].split("## 5.")[0]
+        self.assertIn("network ACLs\nand functions", candidates)
+        self.assertIn("that list is not complete", candidates)
+        self.assertIn("not all of\nthem", scan)
+        self.assertIn("scanned before these\n  keys existed", scan)
+        close = self.skill.split("## 6. Close out")[1].split("## Must not")[0]
+        self.assertIn("`not_answered`", close)
+        self.assertIn("`kinds_not_collected`", close)
+
 
 if __name__ == "__main__":
     unittest.main()
