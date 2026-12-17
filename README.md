@@ -65,7 +65,7 @@ change. [All four reports](specs/aws-readonly-access/) are in the repository.
 | Release  | What it adds                                                            |
 |----------|-------------------------------------------------------------------------|
 | **v0.1** | Read-only AWS access, safety and evidence rules, `/spec` and `/critic`  |
-| v0.2     | `/map`: what is in the account, and which names mislead                 |
+| **v0.2** | `/map`: what is in an account's VPCs, and which names mislead           |
 | v0.3     | A complete example investigation on a fictional company                 |
 | v0.4     | Log access and `/investigate`: plan, evidence, report, critic           |
 
