@@ -23,7 +23,10 @@ scan: ## [TARGET=] [ENV=]  Scan the account's VPCs into source/<target>/map/; ru
 disconnect: ## TARGET= [ENV=]  Operator: remove profiles and session; delete the role on "yes"
 	@$(ROLE) disconnect $(ARGS)
 
+hooks: ## Operator, once per clone: turn on hooks/pre-commit (refuses target data, credentials, real ids)
+	@git config core.hooksPath hooks && echo "OK    pre-commit hook active (core.hooksPath = hooks)"
+
 test: ## Run the tests (stdlib only)
 	@$(PYTHON) -m unittest discover tests
 
-.PHONY: help onboard login check scan disconnect test
+.PHONY: help onboard login check scan disconnect hooks test

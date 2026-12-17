@@ -51,7 +51,8 @@ evidence.
   answer there: what those calls feed is missing, not absent, whether the
   section is empty or only shorter (a listener with no `rules`, a
   `data_stores` with no `databases`). An environment scanned before these
-  keys existed has neither: check its `not_covered.denied` instead.
+  keys existed has neither: check its `not_covered.denied` and
+  `not_covered.skipped` instead.
 
 Then read `topology.yaml`, and each environment's `meta.not_covered`. Its
 `kinds_not_collected` names some kinds no scan lists inside a VPC, not all of

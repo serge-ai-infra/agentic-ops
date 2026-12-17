@@ -14,8 +14,13 @@ Homebrew and the AWS CLI are installed on "yes" if they are missing.
 
 ```
 git clone https://github.com/serge-ai-infra/agentic-ops.git && cd agentic-ops
+make hooks
 make onboard
 ```
+
+`make hooks` turns on `hooks/pre-commit` for this clone; git does not do that
+on its own, and `make check` reminds you while it is off. See
+[Before a commit](#before-a-commit).
 
 It asks for a short project name (e.g. `northwind`) and, if the project spans
 several accounts, an environment (`sandbox`, `prod`). Then it installs
@@ -59,13 +64,14 @@ source/northwind/map/
   raw/<env>/         the answers of the last scan, with manifest.json
 ```
 
-The scan maps what is attached to a VPC: subnets, routes, gateways, security
-groups, instances, scaling groups, container services, load balancers with
-their rules, databases, caches. It keeps structure and leaves out state, and
-lists what it did not cover. A VPC's sections hold only these kinds. Some of
-what the scan never collects there (functions, network interfaces, network
-ACLs) is named under `not_covered` as `kinds_not_collected`; that list is not
-complete. A region whose calls were denied or skipped lists them as
+The scan maps what is attached to a VPC: subnets, routes, gateways, endpoints,
+peering, security groups, instances, scaling groups, container services,
+Kubernetes clusters, load balancers with their rules, target groups,
+databases, caches and their subnet groups. It keeps structure and leaves out
+state, and lists what it did not cover. A VPC's sections hold only these
+kinds. Some of what the scan never collects there (functions, network
+interfaces, network ACLs) is named under `not_covered` as
+`kinds_not_collected`; that list is not complete. A region whose calls were denied or skipped lists them as
 `not_answered`: what they feed is missing there, not absent.
 
 A `topology.yaml` you wrote by hand is never overwritten: the scan stops and
@@ -96,6 +102,30 @@ comes with `/investigate`.
 - The agent's profile stores the absolute path of this clone. If you move it,
   run `make onboard` again.
 
+## Before a commit
+
+`hooks/pre-commit` refuses a commit that stages:
+
+- anything under `source/`, `cache/`, `evidence/` or `workdir/`, an archive,
+  dump, database or key file, a `.env` file, a private key by its usual name;
+- a credential in one of the forms it knows: an AWS access key, secret key or
+  session token, a private key block, a GitHub, GitLab or Grafana token, a
+  JWT;
+- an AWS identifier that looks real: a 12-digit number other than
+  `123456789012` or one digit repeated (also written in groups of four), an
+  ARN carrying one, a resource id of real length, or the account id of a
+  project you have connected.
+
+It judges added lines only and lists every finding with its file and line.
+`hooks/pre-commit --all` applies the same rules to every tracked file.
+
+It does not read hostnames, domains, names of people or resources, addresses
+or dates, and it knows only the forms listed above: a secret in another
+format, or a document it cannot read as text, passes. A clean run is not proof
+that a diff is clean. It runs on `git commit` only, not on a merge or a pull.
+Per-project data stays under `source/`; the hook catches the slip, not the
+sentence. For a false positive, check by hand and commit with `--no-verify`.
+
 ## Layout
 
 | Path                | What                                                          |
@@ -106,6 +136,7 @@ comes with `/investigate`.
 | `tools/aws-role.py` | `make onboard / login / check / disconnect`                   |
 | `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map          |
 | `templates/`        | skeletons the skills fill in: `map/semantics.md`              |
+| `hooks/`            | `pre-commit`, turned on by `make hooks`                       |
 | `iam/`              | the read-only role and the operator user (CloudFormation)     |
 | `tests/`            | stdlib `unittest`, `make test`                                |
 | `specs/`            | one directory per harness change: spec, checklist, verifications |

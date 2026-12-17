@@ -11,7 +11,8 @@ is what the agent follows; `README.md` is for people.
 2. Use only the profile `agentic-ops-<target>[-<env>]`. No other `--profile`,
    no credentials in environment variables.
 3. Never run `make onboard`, `make login`, `make disconnect`. They need the
-   operator's terminal and refuse without one.
+   operator's terminal and refuse without one. `make hooks` is the operator's
+   too: it changes their git configuration.
 4. Before working on an estate, read `rules/aws-safety.md` (what is
    pre-authorised, what is a proposal, what production changes) and
    `rules/evidence.md` (how every claim is labelled and checked).
@@ -33,6 +34,8 @@ is what the agent follows; `README.md` is for people.
 
 - Any write to an estate. Present it as a proposal with the exact command, then stop.
 - A commit or push. Show the file list and the diff first.
+- `git commit --no-verify`. `hooks/pre-commit` refused for a reason: show its
+  output and what you checked by hand.
 - Installing anything on the operator's machine.
 
 ## Changing the harness
@@ -70,6 +73,7 @@ gitignored). Do not copy it into the tree, even temporarily.
 | `tools/aws-role.py` | `make onboard / login / check / disconnect`                     |
 | `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map            |
 | `templates/`        | skeletons the skills fill in: `map/semantics.md`                |
+| `hooks/`            | `pre-commit`: refuses target data, credentials, real AWS ids    |
 | `iam/`              | the read-only role (CloudFormation)                             |
 | `tests/`            | stdlib `unittest`, run by `make test`                           |
 | `specs/`            | one directory per harness change: spec, checklist, verification |

@@ -1313,6 +1313,17 @@ def check_entry(target, entry, closed_ok=False):
     return 1 if failed else 0
 
 
+def hook_active():
+    """Whether git runs hooks/pre-commit here: core.hooksPath is local, a clone does not carry it."""
+    try:
+        out = subprocess.run(["git", "-C", REPO, "config", "core.hooksPath"], capture_output=True, text=True)
+    except OSError:
+        return False
+    # The setting alone is not the hook: on a branch without hooks/, or with the file not
+    # executable, git commits without running anything.
+    return out.stdout.strip().rstrip("/") == "hooks" and os.access(os.path.join(REPO, "hooks", "pre-commit"), os.X_OK)
+
+
 def cmd_check(a):
     if not shutil.which("aws"):
         die("AWS CLI not found: run make onboard.")
@@ -1332,6 +1343,8 @@ def cmd_check(a):
         closed_ok = bool(a.target) and any(session_left(t, e) > 0 for e in entries)
         for e in entries:
             failed += check_entry(t, e, closed_ok)
+    if not hook_active():
+        say("NOTE  pre-commit hook is not active: run make hooks")
     return 1 if failed else 0
 
 

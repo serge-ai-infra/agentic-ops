@@ -495,6 +495,30 @@ class MapAge(unittest.TestCase):
             rc = r.cmd_check(argparse.Namespace(target="northwind", env=None))
         return rc, "\n".join(said)
 
+    def test_check_notes_an_inactive_hook_and_never_fails_on_it(self):
+        note = "NOTE  pre-commit hook is not active: run make hooks"
+        manifest = {"collected_at": "2026-05-14T08:58:00+00:00"}
+        with mock.patch.object(r, "hook_active", return_value=False):
+            off = self.check(manifest)
+        with mock.patch.object(r, "hook_active", return_value=True):
+            on = self.check(manifest)
+        self.assertEqual(off[1].splitlines()[-1], note)
+        self.assertNotIn(note, on[1])
+        self.assertEqual((off[0], on[0]), (0, 0))
+        done = mock.Mock(stdout="hooks/\n")
+        with mock.patch.object(r.subprocess, "run", return_value=done) as run, \
+                mock.patch.object(r.os, "access", return_value=True) as access:
+            self.assertTrue(r.hook_active())
+        self.assertEqual(access.call_args[0], (os.path.join(r.REPO, "hooks", "pre-commit"), os.X_OK))
+        with mock.patch.object(r.subprocess, "run", return_value=done), \
+                mock.patch.object(r.os, "access", return_value=False):
+            self.assertFalse(r.hook_active())  # set, but no executable hook behind it
+        self.assertEqual(run.call_args[0][0][:4], ["git", "-C", r.REPO, "config"])
+        with mock.patch.object(r.subprocess, "run", return_value=mock.Mock(stdout="\n")):
+            self.assertFalse(r.hook_active())
+        with mock.patch.object(r.subprocess, "run", side_effect=OSError):
+            self.assertFalse(r.hook_active())
+
     def test_check_reports_map_age_and_never_fails_on_it(self):
         fresh = self.check({"collected_at": "2026-05-14T08:58:00+00:00"})
         old = self.check({"collected_at": "2026-04-14T09:00:00+00:00"})

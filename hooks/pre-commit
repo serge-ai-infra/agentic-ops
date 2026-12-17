@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Refuse a commit that carries per-target data, a credential or a real-looking AWS identifier.
+
+    hooks/pre-commit          the hook: judges what is staged
+    hooks/pre-commit --all    the same rules over every tracked file, outside a commit
+
+Active only after `make hooks` (git config core.hooksPath hooks): that setting is local
+and a clone does not carry it.
+
+What it refuses:
+
+    paths        anything at or under source/, under cache/ evidence/ workdir/, any
+                 archive, dump, database or key file by its extension, a .env file, a
+                 private key by its usual name
+    credentials  AWS access keys and session tokens, private keys, GitHub / GitLab /
+                 Grafana tokens, a JWT
+    identifiers  a 12-digit number other than the placeholder account and one digit
+                 repeated, also written in groups of four; an ARN carrying one; an AWS
+                 resource id of real length; the account id of a connected target, read
+                 from source/*/aws.json
+
+Only added lines are judged, so an old identifier can be deleted. A line is what git calls
+a line: it ends at a newline and nowhere else, and NUL bytes are dropped before judging, so
+a form feed, a carriage return or UTF-16 does not hide the rest. Every finding is printed
+with its path and line, then the exit code is 1. A credential is never echoed.
+
+What it is not: a reader. A hostname, a domain, a personal name, a resource name, an
+address or a date in a sentence passes. Keeping target data under source/ is the control;
+this catches the mechanical mistakes. A clean run is not proof that a diff is clean.
+
+The way out of a false positive is `git commit --no-verify`, which is the operator's call.
+Exit codes: 0 nothing found, 1 findings, 2 not a git repository or git missing.
+"""
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+PLACEHOLDER_ACCOUNT = "123456789012"
+OUTPUT_DIRS = ("cache", "evidence", "workdir")
+CARRIERS = ("gz", "tgz", "zip", "tar", "bz2", "xz", "7z", "db", "sqlite", "sqlite3", "sql", "dump",
+            "pem", "p12", "pfx", "jks", "keystore", "key")
+KEY_NAMES = ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+VALUE = r"""["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{16,}"""
+CREDENTIALS = [
+    ("an AWS access key id", re.compile(r"A[KS]IA[0-9A-Z]{16}")),
+    ("an AWS secret access key", re.compile(r"aws_secret_access_key\s*=|(?i:aws_secret_access_key|secretaccesskey)" + VALUE)),
+    ("an AWS session token", re.compile(r"(?i:aws_session_token|sessiontoken)" + VALUE)),
+    ("a private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")),
+    ("a GitHub token", re.compile(r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}")),
+    ("a GitLab token", re.compile(r"glpat-[A-Za-z0-9_-]{20,}")),
+    ("a Grafana token", re.compile(r"glsa_[A-Za-z0-9]{16,}")),
+    ("a JWT", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}")),
+]
+ID_PREFIXES = ("i", "sg", "vpc", "subnet", "rtb", "igw", "nat", "eni", "vpce", "ami", "vol", "snap",
+               "acl", "eipalloc", "tgw", "pl", "pcx", "lt", "sgr", "dopt", "vgw", "cgw", "vpn", "fs",
+               "eipassoc", "rtbassoc", "tgw-attach", "vpce-svc", "eni-attach")
+TWELVE = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
+GROUPED = re.compile(r"(?<![0-9])[0-9]{4}([- ])[0-9]{4}\1[0-9]{4}(?![0-9])")
+ARN = re.compile(r"arn:aws[a-z-]*:[^:\s]*:[^:\s]*:([0-9]{12})(?![0-9])")
+# A hyphen may precede the prefix: a compound id, or an id inside a name, is still an id.
+RESOURCE_ID = re.compile(r"(?<![A-Za-z0-9])(?:%s)-(?:[0-9a-f]{17}|[0-9a-f]{8})(?![0-9A-Za-z])"
+                         % "|".join(sorted(ID_PREFIXES, key=len, reverse=True)))
+GITLINK = "160000"
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+# --- pure rules (unit-tested) --------------------------------------------------------
+
+def placeholder(number):
+    """The account ids a tracked file may hold: the documented one, and one digit repeated."""
+    return number == PLACEHOLDER_ACCOUNT or len(set(number)) == 1
+
+
+def shown(path):
+    """A path fit to print: a name that is not UTF-8 keeps its place, not its bytes."""
+    return path.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+def path_findings(paths):
+    """(rule, path, line, detail) for staged paths that must never be committed. Case does
+    not matter: on the operator's file system SOURCE/ and source/ are one directory."""
+    found = []
+    for path in paths:
+        top = path.split("/", 1)[0].lower()
+        base = os.path.basename(path).lower()
+        ext = base.rsplit(".", 1)[-1] if "." in base else ""
+        if top == "source":
+            found.append(("per-target data", path, None, "under source/"))
+        elif top in OUTPUT_DIRS and "/" in path:
+            found.append(("tool output", path, None, "under %s/" % top))
+        elif ext in CARRIERS:
+            found.append(("archive, dump or key file", path, None, "its content cannot be read here"))
+        elif base == ".env" or base.startswith(".env.") or base in KEY_NAMES:
+            found.append(("secrets file", path, None, "named like an environment or private key file"))
+    return found
+
+
+def text_findings(path, line, text, accounts=()):
+    """(rule, path, line, detail) for one added line, or for a path name (line None)."""
+    found = []
+    text = text.replace("\0", "")  # UTF-16 and stray NULs must not split a value
+    for name, pattern in CREDENTIALS:
+        if pattern.search(text):
+            found.append(("credential", path, line, name))  # never the match itself
+    rest = text
+    for match in list(GROUPED.finditer(rest)):
+        number = re.sub(r"[- ]", "", match.group(0))
+        if number in accounts and not placeholder(number):
+            found.append(("identifier", path, line, "account id of a connected target: %s" % match.group(0)))
+        elif not placeholder(number):
+            found.append(("identifier", path, line, "12-digit number %s" % match.group(0)))
+    rest = GROUPED.sub(" ", rest)
+    for account in sorted(set(accounts)):
+        if account in rest and not placeholder(account):
+            found.append(("identifier", path, line, "account id of a connected target: %s" % account))
+            rest = rest.replace(account, " ")
+    for match in ARN.finditer(rest):
+        if not placeholder(match.group(1)):
+            found.append(("identifier", path, line, "ARN with account %s" % match.group(1)))
+    rest = ARN.sub(" ", rest)
+    for number in TWELVE.findall(rest):
+        if not placeholder(number):
+            found.append(("identifier", path, line, "12-digit number %s" % number))
+    for resource in RESOURCE_ID.findall(rest):
+        found.append(("identifier", path, line, "resource id %s" % resource))
+    return found
+
+
+def added_lines(diff):
+    """(line number in the new file, text) for every added line of one file's unified diff.
+
+    A line ends at a newline and nowhere else. What is content is decided by the hunk
+    header's counts, never by how a line looks: content may itself begin with "+++ " or
+    "@@", and a header is only read where no hunk is open."""
+    old = new = number = 0
+    for raw in diff.split("\n"):
+        if old <= 0 and new <= 0:
+            hunk = HUNK.match(raw)
+            if hunk:
+                old = int(hunk.group(1)) if hunk.group(1) is not None else 1
+                number = int(hunk.group(2))
+                new = int(hunk.group(3)) if hunk.group(3) is not None else 1
+            continue
+        if raw.startswith("\\"):
+            continue  # "\ No newline at end of file"
+        if raw.startswith("+"):
+            yield number, raw[1:]
+            new, number = new - 1, number + 1
+        elif raw.startswith("-"):
+            old -= 1
+        else:  # context, when a configuration asks for some
+            old, new, number = old - 1, new - 1, number + 1
+
+
+def connected_accounts(source):
+    """(account ids of connected targets, notes about state files that could not be read)."""
+    accounts, notes = set(), []
+    for state in sorted(glob.glob(os.path.join(source, "*", "aws.json"))):
+        try:
+            with open(state) as f:
+                entries = json.load(f).get("accounts", [])
+            accounts.update(str(e["account"]) for e in entries if isinstance(e, dict) and e.get("account"))
+        except (OSError, ValueError, AttributeError, TypeError):
+            notes.append("could not read %s: its account ids are not checked"
+                         % os.path.join("source", os.path.basename(os.path.dirname(state)), "aws.json"))
+    return accounts, notes
+
+
+def judge(paths, lines, accounts):
+    """Every finding for a set of paths and (path, line, text) triples, in a stable order."""
+    found = path_findings(paths)
+    for path in paths:
+        found += [f for f in text_findings(path, None, path, accounts) if f[0] == "identifier"]
+    for path, number, text in lines:
+        found += text_findings(path, number, text, accounts)
+    return found
+
+
+def report(found, notes, what):
+    lines = ["pre-commit: NOTE  %s" % note for note in notes]
+    if found:
+        lines.append("pre-commit: refusing %s." % what)
+        for rule, path, line, detail in found:
+            lines.append("  %s%s  %s: %s" % (shown(path), "" if line is None else ":%d" % line, rule, detail))
+        lines.append("This repository is public, and per-target data lives outside its tree.")
+        lines.append("A false positive: check by hand, then the operator may commit with --no-verify.")
+    return lines
+
+
+# --- I/O -----------------------------------------------------------------------------
+
+class NotARepository(Exception):
+    pass
+
+
+def git(cwd, *args, names=False):
+    """git's output as text; with names=True as file names, which need not be UTF-8."""
+    try:
+        out = subprocess.run(("git", "-c", "core.quotePath=false") + args, cwd=cwd, capture_output=True)
+    except OSError:
+        raise NotARepository("git is not installed")
+    if out.returncode:
+        raise NotARepository(out.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["git failed"])
+    return os.fsdecode(out.stdout) if names else out.stdout.decode("utf-8", "replace")
+
+
+def staged(top):
+    """Staged paths, and their added lines. Content is read by blob id, never looked up by
+    path: how git reads a pathspec, or what a name is encoded in, cannot make it miss a file.
+    Flags pin the diff's format against the operator's configuration, and --text makes git
+    show what it would call binary."""
+    raw = git(top, "diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff",
+              "--diff-filter=ACMT", names=True).split("\0")
+    paths, lines = [], []
+    for entry, path in zip(raw[::2], raw[1::2]):
+        old_mode, mode, old, new, _ = entry.lstrip(":").split(" ")
+        paths.append(path)
+        if mode == GITLINK or old == new:
+            continue  # a submodule's commit id, or only the mode changed: no content
+        if old_mode == GITLINK or not old.strip("0"):
+            lines += [(path, n, text) for n, text in enumerate(git(top, "cat-file", "blob", new).split("\n"), 1)]
+            continue
+        diff = git(top, "diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff",
+                   "--no-textconv", "--text", old, new)
+        if "\n@@ -" not in diff:
+            raise NotARepository("git showed no diff for a changed file: %s" % shown(path))
+        lines += [(path, number, text) for number, text in added_lines(diff)]
+    return paths, lines
+
+
+def tracked(top):
+    paths = [n for n in git(top, "ls-files", "-z", names=True).split("\0") if n]
+    lines = []
+    for path in paths:
+        full = os.path.join(top, path)
+        if os.path.islink(full) or not os.path.isfile(full):
+            continue
+        with open(full, "rb") as f:
+            data = f.read()
+        lines += [(path, n, text) for n, text in enumerate(data.decode("utf-8", "replace").split("\n"), 1)]
+    return paths, lines
+
+
+def main(argv, cwd=None, out=None):
+    out = out or sys.stderr
+    everything = argv == ["--all"]
+    if argv and not everything:
+        print("usage: hooks/pre-commit [--all]", file=out)
+        return 2
+    try:
+        top = git(cwd or os.getcwd(), "rev-parse", "--show-toplevel", names=True).rstrip("\n")
+        paths, lines = tracked(top) if everything else staged(top)
+    except NotARepository as e:
+        reason = e.args[0] if isinstance(e.args[0], str) else " ".join(e.args[0])
+        print("pre-commit: cannot check, nothing was verified: %s" % reason, file=out)
+        return 2
+    accounts, notes = connected_accounts(os.path.join(top, "source"))
+    found = judge(paths, lines, accounts)
+    for line in report(found, notes, "these tracked files" if everything else "this commit"):
+        print(line, file=out)
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
