@@ -15,13 +15,19 @@ is what the agent follows; `README.md` is for people.
 4. Before working on an estate, read `rules/aws-safety.md` (what is
    pre-authorised, what is a proposal, what production changes) and
    `rules/evidence.md` (how every claim is labelled and checked).
+5. Then read `source/<target>/map/semantics.md`, before `topology.yaml` and
+   before any scan: it records where the estate's names mislead. No map yet,
+   or `make check` shows an old one → `/map <target>`.
 
 ## Without asking
 
 - Read-only AWS calls through the agent profile. The role denies data reads;
   an `AccessDenied` is an answer, not something to work around.
 - Reading this repo and `source/<target>/`.
-- `make check`, `make test`.
+- `make check`, `make test`, `make scan`.
+- Writing under `source/<target>/map/`: `make scan` generates `topology.yaml`
+  and `raw/`; `/map` writes its own block of `semantics.md`. Never edit the
+  generated files by hand.
 
 ## Only after the operator's "yes"
 
@@ -60,8 +66,10 @@ gitignored). Do not copy it into the tree, even temporarily.
 | Path                | What                                                            |
 |---------------------|-----------------------------------------------------------------|
 | `rules/`            | portable norms every skill reads; nothing target-specific       |
-| `.claude/skills/`   | `/spec`, `/critic`                                              |
+| `.claude/skills/`   | `/spec`, `/critic`, `/map`                                      |
 | `tools/aws-role.py` | `make onboard / login / check / disconnect`                     |
+| `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map            |
+| `templates/`        | skeletons the skills fill in: `map/semantics.md`                |
 | `iam/`              | the read-only role (CloudFormation)                             |
 | `tests/`            | stdlib `unittest`, run by `make test`                           |
 | `specs/`            | one directory per harness change: spec, checklist, verification |

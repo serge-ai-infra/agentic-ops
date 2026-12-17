@@ -36,6 +36,10 @@ most 1h at a time; inside the window the agent's profile (`creds`) renews it
 through the operator's sign-in, without a browser. At the deadline `creds`
 refuses with "run make login"; so does a renewal whose sign-in has lapsed.
 Window and credentials: source/northwind/session-sandbox.json (mode 0600).
+With the session open, `login` runs the scan of that environment
+(tools/aws-scan.py, the same as `make scan`); SCAN=0 skips it. A scan that
+fails is reported and leaves the session open. `check` says when each
+environment was last scanned.
 
 `onboard`, `login` and `disconnect` refuse to run without a terminal, so the
 agent cannot sign itself in or extend its session.
@@ -58,6 +62,8 @@ import unicodedata
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE = os.path.join(REPO, "source")
+SCAN_TOOL = os.path.join(REPO, "tools", "aws-scan.py")
+MAP_DEFAULT_ENV = "default"  # the directory of an environment without a name, under map/raw/
 TEMPLATE = os.path.join(REPO, "iam", "readonly-role.yaml")
 OPERATOR_TEMPLATE = os.path.join(REPO, "iam", "operator-user.yaml")
 DATA_HOME = os.environ.get("AGENTIC_OPS_HOME", os.path.expanduser("~/.agentic-ops"))
@@ -81,6 +87,8 @@ def profile_name(target, env=None):
     for value in (target, env):
         if value is not None and not NAME.match(value):
             raise ValueError("'%s': use lowercase letters, digits and '-'" % value)
+    if env == MAP_DEFAULT_ENV:
+        raise ValueError("'%s' is taken: it is how the map calls an environment without a name" % env)
     return "agentic-ops-%s%s" % (target, "-" + env if env else "")
 
 
@@ -190,6 +198,23 @@ def human(seconds):
         return "expired"
     h, m = divmod(seconds // 60, 60)
     return "%dh%02dm" % (h, m) if h else "%dm" % m
+
+
+def ago(seconds):
+    if seconds < 60:
+        return "just now"
+    if seconds >= 86400:
+        return "%dd ago" % (seconds // 86400)
+    return human(seconds) + " ago"
+
+
+def map_line(manifest, target, env, at):
+    """What check says about the map of one environment. Never a failure: age is not an error."""
+    try:
+        age = int((at - parse_time(manifest["collected_at"])).total_seconds())
+    except (TypeError, KeyError, ValueError):
+        return "    NOTE  no map yet: run make scan %s" % make_args(target, env)
+    return "    OK    map scanned %s" % ago(max(age, 0))
 
 
 def profile_section(text, name):
@@ -411,6 +436,10 @@ def state_path(target):
 
 def cache_path(target, env=None):
     return os.path.join(target_dir(target), "session%s.json" % ("-" + env if env else ""))
+
+
+def manifest_path(target, env=None):
+    return os.path.join(target_dir(target), "map", "raw", env or MAP_DEFAULT_ENV, "manifest.json")
 
 
 def load_json(path):
@@ -1179,7 +1208,21 @@ def cmd_login(a):
         "deadline": deadline.replace(microsecond=0).isoformat(), "operator_profile": operator,
         "role_arn": entry["role_arn"], "credentials": creds})
     say(session_opened_message(a.target, a.env, deadline.replace(microsecond=0), seconds))
+    if not getattr(a, "no_scan", False):
+        scan_after_login(a.target, a.env)
     return 0
+
+
+def scan_after_login(target, env):
+    """Refresh the map now that the session is open. Its outcome never changes login's."""
+    args = ["--target", target] + (["--env", env] if env else [])
+    try:
+        code = subprocess.call([sys.executable, SCAN_TOOL] + args)
+    except OSError as e:
+        code = "could not start: %s" % e
+    if code != 0:
+        say("NOTE  the scan did not finish cleanly; the session is open. Again: make scan %s"
+            % make_args(target, env))
 
 
 def assume(operator, role_arn, seconds):
@@ -1235,6 +1278,7 @@ def check_entry(target, entry, closed_ok=False):
     if left <= 0:
         say("    %s  no live session: run make login %s" % ("SKIP" if closed_ok else "FAIL",
                                                            make_args(target, env)))
+        say(map_line(load_json(manifest_path(target, env)), target, env, now()))
         return 0 if closed_ok else 1
     failed = 0
 
@@ -1265,6 +1309,7 @@ def check_entry(target, entry, closed_ok=False):
             report(False, what, "the call succeeded")
         except RuntimeError as e:
             report(denied(e), what, "" if denied(e) else last_line(e))
+    say(map_line(load_json(manifest_path(target, env)), target, env, now()))
     return 1 if failed else 0
 
 
@@ -1397,6 +1442,7 @@ def main(argv):
         s.add_argument("--env", default=None)
         s.add_argument("--duration", default=None)
         s.add_argument("--regions", default=None)
+        s.add_argument("--no-scan", action="store_true")
         s.set_defaults(func=func)
     a = p.parse_args(argv)
     a.target = a.target or None

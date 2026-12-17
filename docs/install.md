@@ -33,8 +33,9 @@ asked only about what is broken.
 ## Every day
 
 ```
-make login TARGET=northwind DURATION=8h     # operator: 15m..12h
+make login TARGET=northwind DURATION=8h     # operator: 15m..12h; then scans
 make check                                  # anyone, the agent included
+make scan TARGET=northwind                  # anyone: rescan the account's VPCs
 make disconnect TARGET=northwind            # profiles, session, the role on "yes"
 ```
 
@@ -44,6 +45,31 @@ without a browser; after it, every call fails with "run make login".
 
 Then start `claude` in this directory. It reads `CLAUDE.md`, runs `make check`
 first, and works only through the agent's profile.
+
+## The map
+
+`make login` ends with a scan of the environment it opened; `SCAN=0` skips
+it. `make scan` is the same scan on demand, and `make check` says when each
+environment was last scanned.
+
+```
+source/northwind/map/
+  topology.yaml      generated: environment -> region -> VPC -> what lives in it
+  semantics.md       yours: what names really mean; /map owns one block
+  raw/<env>/         the answers of the last scan, with manifest.json
+```
+
+The scan maps what is attached to a VPC: subnets, routes, gateways, security
+groups, instances, scaling groups, container services, load balancers with
+their rules, databases, caches. It keeps structure and leaves out state, and
+lists what it did not cover. A `topology.yaml` you wrote by hand is never
+overwritten: the scan stops and names it. A scan in which a call failed, or
+which could not list VPCs at all, replaces nothing either: the last clean map
+stays, and the incomplete one is kept in `raw/.<env>.failed/`.
+
+In Claude Code, `/map northwind` runs the scan and fills the candidates block
+of `semantics.md`: names that disagree with what the API shows, each an
+assumption for you to confirm or drop.
 
 ## What the role can see
 
@@ -70,8 +96,10 @@ comes with `/investigate`.
 |---------------------|---------------------------------------------------------------|
 | `CLAUDE.md`         | the agent's contract, loaded by Claude Code                   |
 | `rules/`            | portable norms: AWS safety, evidence                          |
-| `.claude/skills/`   | `/spec`, `/critic`                                            |
+| `.claude/skills/`   | `/spec`, `/critic`, `/map`                                    |
 | `tools/aws-role.py` | `make onboard / login / check / disconnect`                   |
+| `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map          |
+| `templates/`        | skeletons the skills fill in: `map/semantics.md`              |
 | `iam/`              | the read-only role and the operator user (CloudFormation)     |
 | `tests/`            | stdlib `unittest`, `make test`                                |
 | `specs/`            | one directory per harness change: spec, checklist, verifications |

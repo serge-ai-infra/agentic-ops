@@ -32,6 +32,12 @@ class Naming(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 r.profile_name(bad)
 
+    def test_default_is_not_an_environment_name(self):
+        # map/raw/default/ is the environment without a name; a second one under that name would share it.
+        with self.assertRaises(ValueError):
+            r.profile_name("northwind", "default")
+        self.assertEqual(r.profile_name("default"), "agentic-ops-default")
+
     def test_make_args(self):
         self.assertEqual(r.make_args("northwind"), "TARGET=northwind")
         self.assertEqual(r.make_args("northwind", "sandbox"), "TARGET=northwind ENV=sandbox")
@@ -465,6 +471,86 @@ class Check(unittest.TestCase):
         rc, out = self.run_check([("northwind", None), ("other", None)], target=None)
         self.assertEqual(rc, 1)
         self.assertNotIn("SKIP", out)
+
+
+class MapAge(unittest.TestCase):
+    def check(self, manifest):
+        """northwind with an open session and the given scan manifest. Returns (exit code, output)."""
+        said = []
+
+        def fake_load(path):
+            if path == r.manifest_path("northwind"):
+                return manifest
+            if path.endswith("aws.json"):
+                return {"accounts": [{"env": None, "profile": "agentic-ops-northwind"}]}
+            return dict(CACHE)
+
+        def fake_aws(*args, capture=True):
+            if args[:2] in (("secretsmanager", "get-secret-value"), ("ecs", "describe-task-definition")):
+                raise RuntimeError("An error occurred (AccessDeniedException)")
+            return "arn:aws:sts::123456789012:assumed-role/agentic-ops-readonly/agentic-ops"
+
+        with mock.patch.multiple(r, load_json=fake_load, aws=fake_aws, say=said.append, now=lambda: NOW), \
+                mock.patch.object(r.shutil, "which", return_value="aws"):
+            rc = r.cmd_check(argparse.Namespace(target="northwind", env=None))
+        return rc, "\n".join(said)
+
+    def test_check_reports_map_age_and_never_fails_on_it(self):
+        fresh = self.check({"collected_at": "2026-05-14T08:58:00+00:00"})
+        old = self.check({"collected_at": "2026-04-14T09:00:00+00:00"})
+        never = self.check(None)
+        self.assertIn("OK    map scanned 2m ago", fresh[1])
+        self.assertIn("OK    map scanned 30d ago", old[1])
+        self.assertIn("NOTE  no map yet: run make scan TARGET=northwind", never[1])
+        self.assertEqual((fresh[0], old[0], never[0]), (0, 0, 0))
+
+    def test_ages(self):
+        self.assertEqual([r.ago(n) for n in (0, 59, 60, 3600 + 120, 86400 * 2 + 5)],
+                         ["just now", "just now", "1m ago", "1h02m ago", "2d ago"])
+        self.assertIn("no map yet", r.map_line({"calls": []}, "northwind", "prod", NOW))
+        self.assertIn("TARGET=northwind ENV=prod", r.map_line(None, "northwind", "prod", NOW))
+
+    def test_the_manifest_is_where_the_scan_writes_it(self):
+        self.assertTrue(r.manifest_path("northwind").endswith(
+            os.path.join("northwind", "map", "raw", "default", "manifest.json")))
+        self.assertTrue(r.manifest_path("northwind", "prod").endswith(os.path.join("raw", "prod", "manifest.json")))
+
+
+class LoginScans(unittest.TestCase):
+    def login(self, scan_code=0, no_scan=False, env=None):
+        """cmd_login with AWS stubbed. Returns (exit code, scan invocations, output)."""
+        said, entry = [], {"env": env, "account": "123456789012", "operator_profile": "agentic-ops-northwind-operator",
+                           "role_arn": CACHE["role_arn"]}
+        who = {"Arn": "arn:aws:iam::123456789012:user/agentic-ops-operator", "Account": "123456789012"}
+        with mock.patch.multiple(r, need_tty=lambda c: None, require_entry=lambda t, e: entry,
+                                 identity=lambda p: who, assume=lambda *a: CREDS, write_private=lambda *a: None,
+                                 say=said.append, now=lambda: NOW), \
+                mock.patch.object(r.subprocess, "call", side_effect=scan_code if isinstance(scan_code, Exception)
+                                  else None, return_value=scan_code) as call:
+            rc = r.cmd_login(argparse.Namespace(target="northwind", env=env, duration="1h", no_scan=no_scan))
+        return rc, [c.args[0] for c in call.call_args_list], "\n".join(said)
+
+    def test_login_runs_the_scan_for_the_environment_it_opened(self):
+        rc, calls, _ = self.login(env="prod")
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [[r.sys.executable, r.SCAN_TOOL, "--target", "northwind", "--env", "prod"]])
+        self.assertTrue(os.path.isfile(r.SCAN_TOOL))
+        self.assertEqual(self.login()[1][0][2:], ["--target", "northwind"])
+
+    def test_login_with_scan_0_does_not_scan(self):
+        rc, calls, out = self.login(no_scan=True)
+        self.assertEqual((rc, calls), (0, []))
+        self.assertNotIn("scan", out)
+
+    def test_a_failed_scan_does_not_fail_login(self):
+        for failure in (1, OSError("no such file")):
+            rc, calls, out = self.login(scan_code=failure)
+            self.assertEqual((rc, len(calls)), (0, 1))
+            self.assertIn("the session is open. Again: make scan TARGET=northwind", out)
+
+    def test_scan_0_reaches_the_tool_as_a_flag(self):
+        with open(os.path.join(os.path.dirname(PATH), "..", "Makefile")) as f:
+            self.assertIn("login $(ARGS) $(if $(filter 0,$(SCAN)),--no-scan)", f.read())
 
 
 class SessionOpened(unittest.TestCase):

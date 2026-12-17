@@ -9,7 +9,7 @@ operator signs in again by hand.
 
 ## Non-goals
 
-- Scanning the estate into `topology.yaml` (`/onboard` skill, next spec).
+- Scanning the estate into `topology.yaml` (`/map` skill, next spec).
 - Log, metric or database access for investigations: a later, separate grant.
 - Tools other than AWS CLI (`session-manager-plugin`, `mysql`, `claude`): `make doctor`, later.
 - Linux and Windows. macOS only; other systems get a clear refusal.

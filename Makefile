@@ -6,16 +6,19 @@ ARGS = $(if $(TARGET),--target $(TARGET)) $(if $(ENV),--env $(ENV)) $(if $(DURAT
 
 help: ## Show commands
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  make %-11s %s\n", $$1, $$2}'
-	@echo "  TARGET=<name> [ENV=<name>] picks the estate; DURATION=1h (15m..12h) is how long login lasts."
+	@echo "  TARGET=<name> [ENV=<name>] picks the estate; DURATION=1h (15m..12h) is how long login lasts; SCAN=0 skips its scan."
 
 onboard: ## [TARGET=] [ENV=] [REGIONS=a,b]  Operator, once per account: sign-in, role, regions, profile; reconnects if connected
 	@$(ROLE) onboard $(ARGS)
 
-login: ## TARGET= [ENV=] [DURATION=1h]  Operator, daily: take the role; access ends after DURATION
-	@$(ROLE) login $(ARGS)
+login: ## TARGET= [ENV=] [DURATION=1h] [SCAN=0]  Operator, daily: take the role, then scan; access ends after DURATION
+	@$(ROLE) login $(ARGS) $(if $(filter 0,$(SCAN)),--no-scan)
 
 check: ## [TARGET=] [ENV=]  Role works, infrastructure visible, data out of reach (agent may run it)
 	@$(ROLE) check $(ARGS)
+
+scan: ## [TARGET=] [ENV=]  Scan the account's VPCs into source/<target>/map/; run again to rescan (agent may run it)
+	@$(PYTHON) tools/aws-scan.py $(if $(TARGET),--target $(TARGET)) $(if $(ENV),--env $(ENV))
 
 disconnect: ## TARGET= [ENV=]  Operator: remove profiles and session; delete the role on "yes"
 	@$(ROLE) disconnect $(ARGS)
@@ -23,4 +26,4 @@ disconnect: ## TARGET= [ENV=]  Operator: remove profiles and session; delete the
 test: ## Run the tests (stdlib only)
 	@$(PYTHON) -m unittest discover tests
 
-.PHONY: help onboard login check disconnect test
+.PHONY: help onboard login check scan disconnect test
