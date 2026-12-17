@@ -22,9 +22,9 @@ make onboard
 on its own, and `make check` reminds you while it is off. See
 [Before a commit](#before-a-commit).
 
-It asks for a short project name (e.g. `northwind`) and, if the project spans
-several accounts, an environment (`sandbox`, `prod`). Then it installs
-Homebrew and the AWS CLI if missing, signs you in (an existing AWS CLI
+`make onboard` asks for a short project name (e.g. `northwind`) and, if the
+project spans several accounts, an environment (`sandbox`, `prod`). Then it
+installs Homebrew and the AWS CLI if missing, signs you in (an existing AWS CLI
 profile, or `aws login` in the browser, no access keys), creates the role
 `agentic-ops-readonly` from `iam/readonly-role.yaml` on "yes", and writes the
 agent's profile `agentic-ops-<project>[-<env>]`. That profile holds no
@@ -71,13 +71,14 @@ databases, caches and their subnet groups. It keeps structure and leaves out
 state, and lists what it did not cover. A VPC's sections hold only these
 kinds. Some of what the scan never collects there (functions, network
 interfaces, network ACLs) is named under `not_covered` as
-`kinds_not_collected`; that list is not complete. A region whose calls were denied or skipped lists them as
-`not_answered`: what they feed is missing there, not absent.
+`kinds_not_collected`; that list is not complete. A region whose calls were
+denied or skipped lists them as `not_answered`: what they feed is missing
+there, not absent.
 
 A `topology.yaml` you wrote by hand is never overwritten: the scan stops and
-names it. A scan in which a call failed, or
-which could not list VPCs at all, replaces nothing either: the last clean map
-stays, and the incomplete one is kept in `raw/.<env>.failed/`.
+names it. A scan in which a call failed, or which could not list VPCs at all,
+replaces nothing either: the last clean map stays, and the incomplete one is
+kept in `raw/.<env>.failed/`.
 
 In Claude Code, `/map northwind` runs the scan and fills the candidates block
 of `semantics.md`: names that disagree with what the API shows, each an
@@ -117,7 +118,9 @@ comes with `/investigate`.
   project you have connected.
 
 It judges added lines only and lists every finding with its file and line.
-`hooks/pre-commit --all` applies the same rules to every tracked file.
+`hooks/pre-commit --all` applies the same rules to every tracked file. A line
+with escapes in it (JSON, percent-encoding, terminal colours) is read both as
+written and unescaped; base64 and compressed content is not read.
 
 It does not read hostnames, domains, names of people or resources, addresses
 or dates, and it knows only the forms listed above: a secret in another

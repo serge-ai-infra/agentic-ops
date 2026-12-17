@@ -21,7 +21,8 @@ What it refuses:
 
 Only added lines are judged, so an old identifier can be deleted. A line is what git calls
 a line: it ends at a newline and nowhere else, and NUL bytes are dropped before judging, so
-a form feed, a carriage return or UTF-16 does not hide the rest. Every finding is printed
+a form feed, a carriage return or UTF-16 does not hide the rest. A line holding escapes
+(JSON, percent-encoding, terminal colours) is judged as written and unescaped. Every finding is printed
 with its path and line, then the exit code is 1. A credential is never echoed.
 
 What it is not: a reader. A hostname, a domain, a personal name, a resource name, an
@@ -63,6 +64,11 @@ ARN = re.compile(r"arn:aws[a-z-]*:[^:\s]*:[^:\s]*:([0-9]{12})(?![0-9])")
 # A hyphen may precede the prefix: a compound id, or an id inside a name, is still an id.
 RESOURCE_ID = re.compile(r"(?<![A-Za-z0-9])(?:%s)-(?:[0-9a-f]{17}|[0-9a-f]{8})(?![0-9A-Za-z])"
                          % "|".join(sorted(ID_PREFIXES, key=len, reverse=True)))
+ESCAPE = re.compile(r"%(?P<hex>[0-9A-Fa-f]{2})|\\(?:u(?P<u>[0-9A-Fa-f]{4})|x(?P<x>[0-9A-Fa-f]{2})"
+                    r"|(?P<oct>0[0-7]{0,2})|(?P<one>[nrtbfve\"'/\\]))")
+SIMPLE = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "e": "\x1b"}
+COLOUR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ROUNDS = 3
 GITLINK = "160000"
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
@@ -98,34 +104,59 @@ def path_findings(paths):
     return found
 
 
-def text_findings(path, line, text, accounts=()):
-    """(rule, path, line, detail) for one added line, or for a path name (line None)."""
-    found = []
-    text = text.replace("\0", "")  # UTF-16 and stray NULs must not split a value
-    for name, pattern in CREDENTIALS:
-        if pattern.search(text):
-            found.append(("credential", path, line, name))  # never the match itself
-    rest = text
-    for match in list(GROUPED.finditer(rest)):
+def unescaped(text):
+    """The line as it reads once unescaped: percent-encoding, JSON and shell escapes decoded,
+    terminal colours dropped. Escapes nest (JSON in a JSON string), so up to ROUNDS times."""
+    def decode(match):
+        code = match.group("hex") or match.group("u") or match.group("x")
+        if code:
+            char = chr(int(code, 16))
+        elif match.group("oct"):
+            char = chr(int(match.group("oct"), 8))
+        else:
+            char = SIMPLE.get(match.group("one"), match.group("one"))
+        return " " if char == "\0" else char
+
+    for _ in range(ROUNDS):
+        before, text = text, COLOUR.sub("", ESCAPE.sub(decode, text))
+        if text == before:
+            break
+    return text
+
+
+def values(text, accounts):
+    """(rule, what it is, value) for one text. The value of a credential is None: never echoed."""
+    found = [("credential", name, None) for name, pattern in CREDENTIALS if pattern.search(text)]
+    connected = "account id of a connected target: "
+    for match in GROUPED.finditer(text):
         number = re.sub(r"[- ]", "", match.group(0))
-        if number in accounts and not placeholder(number):
-            found.append(("identifier", path, line, "account id of a connected target: %s" % match.group(0)))
-        elif not placeholder(number):
-            found.append(("identifier", path, line, "12-digit number %s" % match.group(0)))
-    rest = GROUPED.sub(" ", rest)
-    for account in sorted(set(accounts)):
-        if account in rest and not placeholder(account):
-            found.append(("identifier", path, line, "account id of a connected target: %s" % account))
-            rest = rest.replace(account, " ")
-    for match in ARN.finditer(rest):
-        if not placeholder(match.group(1)):
-            found.append(("identifier", path, line, "ARN with account %s" % match.group(1)))
-    rest = ARN.sub(" ", rest)
-    for number in TWELVE.findall(rest):
         if not placeholder(number):
-            found.append(("identifier", path, line, "12-digit number %s" % number))
-    for resource in RESOURCE_ID.findall(rest):
-        found.append(("identifier", path, line, "resource id %s" % resource))
+            found.append(("identifier", connected if number in accounts else "12-digit number ", match.group(0)))
+    text = GROUPED.sub(" ", text)
+    for account in sorted(set(accounts)):
+        if account in text and not placeholder(account):
+            found.append(("identifier", connected, account))
+            text = text.replace(account, " ")
+    found += [("identifier", "ARN with account ", n) for n in ARN.findall(text) if not placeholder(n)]
+    text = ARN.sub(" ", text)
+    found += [("identifier", "12-digit number ", n) for n in TWELVE.findall(text) if not placeholder(n)]
+    found += [("identifier", "resource id ", r) for r in RESOURCE_ID.findall(text)]
+    return found
+
+
+def text_findings(path, line, text, accounts=()):
+    """(rule, path, line, detail) for one added line, or for a path name (line None).
+
+    The line is judged as written and again unescaped: an escape can hide a value, and
+    unescaping can spoil one. The second reading adds only values the first did not see."""
+    text = text.replace("\0", "")  # UTF-16 and stray NULs must not split a value
+    plain = values(text, accounts)
+    found = [(rule, path, line, what + (value or "")) for rule, what, value in plain]
+    read = unescaped(text)
+    if read != text:
+        seen = {value or what for _, what, value in plain}
+        found += [(rule, path, line, "%s%s (escaped)" % (what, value or ""))
+                  for rule, what, value in values(read, accounts) if (value or what) not in seen]
     return found
 
 
@@ -158,7 +189,7 @@ def added_lines(diff):
 def connected_accounts(source):
     """(account ids of connected targets, notes about state files that could not be read)."""
     accounts, notes = set(), []
-    for state in sorted(glob.glob(os.path.join(source, "*", "aws.json"))):
+    for state in sorted(glob.glob(os.path.join(glob.escape(source), "*", "aws.json"))):
         try:
             with open(state) as f:
                 entries = json.load(f).get("accounts", [])
@@ -236,7 +267,10 @@ def tracked(top):
     lines = []
     for path in paths:
         full = os.path.join(top, path)
-        if os.path.islink(full) or not os.path.isfile(full):
+        if os.path.islink(full):
+            lines.append((path, 1, os.fsencode(os.readlink(full)).decode("utf-8", "replace")))
+            continue  # judged by what it says, as the hook does; never followed
+        if not os.path.isfile(full):
             continue
         with open(full, "rb") as f:
             data = f.read()

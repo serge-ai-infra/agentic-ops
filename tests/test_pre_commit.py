@@ -88,6 +88,48 @@ class Lines(unittest.TestCase):
                      '{"SecretAccessKey": creds, "SessionToken": token}', "AWS_SESSION_TOKEN=$TOKEN"):
             self.assertEqual(h.text_findings("a.py", 1, text), [], text)
 
+    def test_escaped_values_are_refused(self):
+        rid = "vpc-" + HEX8
+        forms = {
+            r'{"a": "x\n%s"}' % rid: rid, r"x\t%s" % rid: rid, "x%2F" + rid: rid, "x%252F" + rid: rid,
+            "\x1b[1;32m" + rid + "\x1b[0m": rid, r"\u001b[32m" + rid: rid, r"\x1b[32m" + rid: rid,
+            r"\e[32m" + rid: rid, r"\033[32m" + rid: rid, rid.replace("-", "%2D"): rid,
+            "%22" + ACCOUNT: ACCOUNT, r"\u0022" + ACCOUNT: ACCOUNT, "acct%20" + GROUPED: GROUPED,
+        }
+        for text, value in forms.items():
+            found = h.text_findings("a", 1, text)
+            self.assertEqual(len(found), 1, text)
+            self.assertTrue(found[0][3].endswith(value + " (escaped)"), found[0][3])
+        nested = {r"{\"SecretAccessKey\": \"%s\"}" % SECRET: "an AWS secret access key",
+                  r"{\"SessionToken\":\"%s\"}" % TOKEN: "an AWS session token",
+                  r"{\\\"SessionToken\\\":\\\"%s\\\"}" % TOKEN: "an AWS session token"}
+        for text, name in nested.items():
+            found = h.text_findings("a", 1, text)
+            self.assertEqual([(f[0], f[3]) for f in found], [("credential", name + " (escaped)")], text)
+            for secret in (SECRET, TOKEN):
+                self.assertNotIn(secret, "\n".join(h.report(found, [], "this commit")))
+        self.assertEqual(details(h.judge(["docs/x%2F" + rid], [], set())), ["resource id %s (escaped)" % rid])
+
+    def test_unescaping_keeps_plain_findings_and_placeholders(self):
+        rid = "vpc-" + HEX8
+        self.assertEqual(details(h.text_findings("a", 1, rid)), ["resource id " + rid])
+        self.assertEqual(details(h.text_findings("a", 1, r"%s and \n%s" % (rid, rid))), ["resource id " + rid])
+        # Decoding spoils these (a thirteenth digit, a letter at the end): found as written.
+        self.assertEqual(details(h.text_findings("a", 1, ACCOUNT + "%37")), ["12-digit number " + ACCOUNT])
+        self.assertEqual(details(h.text_findings("a", 1, rid + "%41")), ["resource id " + rid])
+        self.assertEqual(details(h.text_findings("a", 1, "arn%3Aaws%3Aiam%3A%3A" + ACCOUNT + "%3Arole")),
+                         ["12-digit number " + ACCOUNT])
+        for value in ("123456789012", "vpc-1", "subnet-pub"):
+            for form in (r"\n%s", "%%2F%s", "%%252F%s", r"\u0022%s", "\x1b[32m%s", r"\033[32m%s"):
+                self.assertEqual(h.text_findings("a", 1, form % value), [], form % value)
+
+    def test_unescaping_stops_after_three_rounds(self):
+        rid = "vpc-" + HEX8
+        self.assertEqual(h.ROUNDS, 3)
+        self.assertEqual(details(h.text_findings("a", 1, "%25252F" + rid)), ["resource id %s (escaped)" % rid])
+        self.assertEqual(h.unescaped("%2525252F"), "%2F")
+        self.assertEqual(h.unescaped(r"50% of a\q C:\dir"), r"50% of a\q C:\dir")
+
     def test_an_account_id_in_groups_of_four_is_refused(self):
         spaced = GROUPED.replace("-", " ")
         for text in (GROUPED, "acct %s." % spaced):
@@ -138,6 +180,14 @@ class Lines(unittest.TestCase):
                          ["account id of a connected target: " + ACCOUNT])
         self.assertEqual(details(h.text_findings("a", 1, "id %s" % ACCOUNT, accounts)),
                          ["account id of a connected target: " + ACCOUNT])  # reported once, not twice
+
+    def test_a_clone_path_with_glob_characters_still_reads_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "clone [1]*?", "source")
+            os.makedirs(os.path.join(source, "northwind"))
+            with open(os.path.join(source, "northwind", "aws.json"), "w") as f:
+                json.dump({"accounts": [{"account": ACCOUNT}]}, f)
+            self.assertEqual(h.connected_accounts(source), ({ACCOUNT}, []))
 
     def test_no_source_directory_is_not_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -369,6 +419,16 @@ class Repo(unittest.TestCase):
         self.assertIn("  blob.bin:1  identifier", out)  # a NUL byte does not excuse a file
         self.assertNotIn(OTHER, out)
         self.assertEqual(self.run_hook("--everything")[0], 2)
+
+    def test_all_mode_judges_link_targets(self):
+        os.symlink("missing/%s" % ACCOUNT, os.path.join(self.top, "bad"))
+        os.symlink("missing/file", os.path.join(self.top, "dangling"))
+        self.git("add", "bad", "dangling")
+        hook, everything = self.run_hook(), self.run_hook("--all")
+        line = "  bad:1  identifier: 12-digit number " + ACCOUNT
+        for code, out in (hook, everything):
+            self.assertEqual(code, 1)
+            self.assertEqual([x for x in out.splitlines() if "identifier" in x], [line])
 
     def test_outside_a_repository_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:
