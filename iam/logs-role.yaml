@@ -1,0 +1,152 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  agentic-ops logs role: reads the log sources the operator named and nothing
+  else. Off until `make logs` creates it; taken only by `make login LOGS=1`.
+  The read-only role, agentic-ops-readonly, is separate and reads no data.
+
+Parameters:
+  RoleName:
+    Type: String
+    Default: agentic-ops-logs
+  TrustedPrincipalArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Who may assume the role. Empty = any principal in this account that is itself
+      allowed sts:AssumeRole on it (e.g. the operator's console sign-in).
+  MaxSessionSeconds:
+    Type: Number
+    Default: 43200
+    MinValue: 3600
+    MaxValue: 43200
+  LogGroupArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: "CloudWatch log groups, each as arn:...:log-group:<name>:* . Empty = none."
+  ObjectArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: "Load balancer logs in S3, each as arn:...:<bucket>/<path>/elasticloadbalancing/* . Empty = none."
+  BucketArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: "The buckets of ObjectArns, so that their log files can be listed."
+  KeyPrefixes:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: "The paths of ObjectArns, each as <path>/elasticloadbalancing/* . Only these can be listed."
+
+Conditions:
+  AnyPrincipalInAccount: !Equals [!Ref TrustedPrincipalArn, ""]
+  HasLogGroups: !Not [!Equals [!Join ["", !Ref LogGroupArns], ""]]
+  HasObjects: !Not [!Equals [!Join ["", !Ref ObjectArns], ""]]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: agentic-ops logs, reads only the log sources the operator named
+      MaxSessionDuration: !Ref MaxSessionSeconds
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [AnyPrincipalInAccount, !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root", !Ref TrustedPrincipalArn]
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: named-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - !If
+                - HasLogGroups
+                - Sid: ReadNamedLogGroups
+                  Effect: Allow
+                  Action:
+                    - logs:FilterLogEvents
+                    - logs:GetLogEvents
+                  Resource: !Ref LogGroupArns
+                - !Ref AWS::NoValue
+              - !If
+                - HasObjects
+                - Sid: ReadNamedObjects
+                  Effect: Allow
+                  Action:
+                    - s3:GetObject
+                  Resource: !Ref ObjectArns
+                - !Ref AWS::NoValue
+              - !If
+                - HasObjects
+                - Sid: ListNamedObjects
+                  Effect: Allow
+                  Action:
+                    - s3:ListBucket
+                  Resource: !Ref BucketArns
+                  Condition:
+                    StringLike:
+                      s3:prefix: !Ref KeyPrefixes
+                - !Ref AWS::NoValue
+              # Guard: the same limits as denials, so a broader policy attached later adds nothing.
+              - Sid: DenyEveryOtherAction
+                Effect: Deny
+                NotAction:
+                  - logs:FilterLogEvents
+                  - logs:GetLogEvents
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource: "*"
+              - !If
+                - HasLogGroups
+                - Sid: DenyOtherLogGroups
+                  Effect: Deny
+                  Action:
+                    - logs:FilterLogEvents
+                    - logs:GetLogEvents
+                  NotResource: !Ref LogGroupArns
+                - Sid: DenyAllLogGroups
+                  Effect: Deny
+                  Action:
+                    - logs:FilterLogEvents
+                    - logs:GetLogEvents
+                  Resource: "*"
+              - !If
+                - HasObjects
+                - Sid: DenyOtherObjects
+                  Effect: Deny
+                  Action:
+                    - s3:GetObject
+                  NotResource: !Ref ObjectArns
+                - Sid: DenyAllObjects
+                  Effect: Deny
+                  Action:
+                    - s3:GetObject
+                  Resource: "*"
+              - !If
+                - HasObjects
+                - Sid: DenyOtherBuckets
+                  Effect: Deny
+                  Action:
+                    - s3:ListBucket
+                  NotResource: !Ref BucketArns
+                - Sid: DenyAllBuckets
+                  Effect: Deny
+                  Action:
+                    - s3:ListBucket
+                  Resource: "*"
+              - !If
+                - HasObjects
+                - Sid: DenyOtherPrefixes   # also when no prefix is given: listing the whole bucket
+                  Effect: Deny
+                  Action:
+                    - s3:ListBucket
+                  Resource: "*"
+                  Condition:
+                    StringNotLike:
+                      s3:prefix: !Ref KeyPrefixes
+                - !Ref AWS::NoValue
+
+Outputs:
+  RoleArn:
+    Value: !GetAtt Role.Arn

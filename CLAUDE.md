@@ -8,15 +8,20 @@ is what the agent follows; `README.md` is for people.
 1. Before the first AWS call in a session: `make check TARGET=<name>`.
    - "not connected" → ask the operator to run `make onboard TARGET=<name>`.
    - "session expired" / "no live session" → ask the operator to run `make login TARGET=<name>`.
-2. Use only the profile `agentic-ops-<target>[-<env>]`. No other `--profile`,
-   no credentials in environment variables.
-3. Never run `make onboard`, `make login`, `make disconnect`. They need the
-   operator's terminal and refuse without one. `make hooks` is the operator's
-   too: it changes their git configuration.
-4. Before working on an estate, read `rules/aws-safety.md` (what is
+2. Use only the profile `agentic-ops-<target>[-<env>]`, and for logs
+   `agentic-ops-<target>[-<env>]-logs`. No other `--profile`, no credentials in
+   environment variables.
+3. Never run `make onboard`, `make login`, `make logs`, `make disconnect`. They
+   need the operator's terminal and refuse without one. `make hooks` is the
+   operator's too: it changes their git configuration.
+4. Logs are off until the operator chooses them (`make logs`) and opens them
+   (`make login ... LOGS=1`). Read them only with `tools/alb-logs.py` and
+   `tools/cloudwatch-logs.py`. Closed, or a source not chosen → say what you
+   need it for and ask; do not look for another way to the same data.
+5. Before working on an estate, read `rules/aws-safety.md` (what is
    pre-authorised, what is a proposal, what production changes) and
    `rules/evidence.md` (how every claim is labelled and checked).
-5. Then read `source/<target>/map/semantics.md`, before `topology.yaml` and
+6. Then read `source/<target>/map/semantics.md`, before `topology.yaml` and
    before any scan: it records where the estate's names mislead. No map yet,
    or `make check` shows an old one → `/map <target>`.
 
@@ -26,6 +31,8 @@ is what the agent follows; `README.md` is for people.
   an `AccessDenied` is an answer, not something to work around.
 - Reading this repo and `source/<target>/`.
 - `make check`, `make test`, `make scan`.
+- Reading chosen logs while a log session is open. What is downloaded stays in
+  `source/<target>/logs/`; quote from it only what the finding needs.
 - Writing under `source/<target>/map/`: `make scan` generates `topology.yaml`
   and `raw/`; `/map` writes its own block of `semantics.md`. Never edit the
   generated files by hand.
@@ -70,11 +77,12 @@ gitignored). Do not copy it into the tree, even temporarily.
 |---------------------|-----------------------------------------------------------------|
 | `rules/`            | portable norms every skill reads; nothing target-specific       |
 | `.claude/skills/`   | `/spec`, `/critic`, `/map`                                      |
-| `tools/aws-role.py` | `make onboard / login / check / disconnect`                     |
+| `tools/aws-role.py` | `make onboard / login / logs / check / disconnect`              |
 | `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map            |
+| `tools/*-logs.py`   | read the logs the operator chose: load balancer, CloudWatch     |
 | `templates/`        | skeletons the skills fill in: `map/semantics.md`                |
 | `hooks/`            | `pre-commit`: refuses target data, credentials, real AWS ids    |
-| `iam/`              | the read-only role (CloudFormation)                             |
+| `iam/`              | the read-only role, the logs role, the operator user            |
 | `tests/`            | stdlib `unittest`, run by `make test`                           |
 | `examples/`         | a fictional company's investigation; every file says so         |
 | `specs/`            | one directory per harness change: spec, checklist, verification |

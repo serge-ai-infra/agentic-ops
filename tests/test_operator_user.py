@@ -1,4 +1,4 @@
-"""The operator user may sign in and take the read-only role, nothing else."""
+"""The operator user may sign in and take the two agentic-ops roles, nothing else."""
 
 import os
 import re
@@ -13,10 +13,12 @@ class OperatorUser(unittest.TestCase):
         with open(TEMPLATE) as f:
             cls.text = f.read()
 
-    def test_only_two_actions_on_the_role(self):
+    def test_only_two_actions_on_the_two_roles(self):
         actions = re.findall(r"^\s*- ([a-z0-9-]+:[A-Za-z*]+)\s*$", self.text, re.M)
         self.assertEqual(sorted(actions), ["iam:GetRole", "sts:AssumeRole"])
-        self.assertIn(":role/${RoleName}", self.text)
+        self.assertEqual(re.findall(r":role/(\S+)\"", self.text), ["${RoleName}", "${LogsRoleName}"])
+        self.assertEqual(re.findall(r"Default: (agentic-ops-\S+)", self.text),
+                         ["agentic-ops-operator", "agentic-ops-readonly", "agentic-ops-logs"])
         self.assertNotRegex(self.text, r'Resource:\s*"\*"')
 
     def test_managed_policies_are_sign_in_only(self):

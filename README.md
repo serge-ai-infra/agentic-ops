@@ -21,8 +21,11 @@ because it gets acted on.
 
 ## What this does about it
 
-- **Read-only by construction.** The agent gets one IAM role that can describe
+- **Read-only by construction.** The agent gets an IAM role that can describe
   infrastructure and is explicitly denied secrets. Tests fail if that changes.
+- **Logs are off until you turn them on.** A second role reads only the log
+  sources you named. The agent gets it in sessions where you ask for it; that
+  part rests on its contract, not on AWS (see the install guide's Limits).
 - **No keys, no MCP server.** Nothing extra to install, update or trust with a
   token.
 - **Access that ends.** The operator opens a session of 15 minutes to 12 hours.
@@ -37,6 +40,8 @@ because it gets acted on.
 ```mermaid
 flowchart LR
     op([Operator]) -->|make onboard, once| role[IAM role<br/>describe / list only]
+    op -.->|make logs, optional| logs[second IAM role<br/>named logs only]
+    logs -.-> profile
     op -->|make login, daily| window[session window<br/>15m to 12h]
     window --> profile[agent profile<br/>no stored keys]
     role --> profile

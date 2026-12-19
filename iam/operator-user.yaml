@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   agentic-ops operator: an IAM user whose only rights are to sign in with
-  `aws login` and take the read-only role. For accounts where the only sign-in
+  `aws login` and take the read-only role or the logs role. For accounts where the only sign-in
   is the root user, which AWS never lets take a role. Created by `make onboard`
   after a typed "yes"; no access keys, the console password is set outside
   this template.
@@ -13,6 +13,10 @@ Parameters:
   RoleName:
     Type: String
     Default: agentic-ops-readonly
+  LogsRoleName:
+    Type: String
+    Default: agentic-ops-logs
+    Description: Exists only after `make logs`; until then this right leads nowhere.
 
 Resources:
   Operator:
@@ -23,13 +27,15 @@ Resources:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/SignInLocalDevelopmentAccess"   # aws login
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/IAMUserChangePassword"          # first sign-in
       Policies:
-        - PolicyName: take-readonly-role
+        - PolicyName: take-agentic-ops-roles
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Sid: TakeRole
                 Effect: Allow
-                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}"
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${RoleName}"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${LogsRoleName}"
                 Action:
                   - sts:AssumeRole
                   - iam:GetRole

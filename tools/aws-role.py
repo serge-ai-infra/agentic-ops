@@ -4,7 +4,8 @@
 Operator, in a terminal:
 
     make onboard                                                   # once per account; asks for the rest
-    make login      TARGET=northwind [ENV=sandbox] [DURATION=1h]   # daily
+    make login      TARGET=northwind [ENV=sandbox] [DURATION=1h]   # daily; LOGS=1 opens logs too
+    make logs       TARGET=northwind [ENV=sandbox]                 # choose which logs may be read
     make disconnect TARGET=northwind [ENV=sandbox]
 
 Anyone, the agent included:
@@ -41,8 +42,18 @@ With the session open, `login` runs the scan of that environment
 fails is reported and leaves the session open. `check` says when each
 environment was last scanned.
 
-`onboard`, `login` and `disconnect` refuse to run without a terminal, so the
-agent cannot sign itself in or extend its session.
+`logs` turns on log access, which is off until then. It lists the load
+balancers' access logs and the CloudWatch log groups, the operator picks, and a
+second role, `agentic-ops-logs` (iam/logs-role.yaml), is created that reads
+those and nothing else. `login LOGS=1` takes it until the same deadline, for the
+profile agentic-ops-northwind-sandbox-logs; a login without LOGS=1 closes it.
+The first role never reads logs.
+
+`onboard`, `login`, `logs` and `disconnect` refuse to run without a terminal.
+That keeps an agent that follows CLAUDE.md from signing itself in, extending its
+session or widening what it reads. It is not a boundary: a process that fakes a
+terminal passes it, and session deadlines are files the agent's user can write.
+What AWS enforces is the roles' policies: what can be read, not until when.
 
 Account IDs, ARNs and profiles stay on this machine: ~/.aws/config and
 source/<target>/aws.json. `source` is a symlink to ~/.agentic-ops/source
@@ -68,7 +79,9 @@ TEMPLATE = os.path.join(REPO, "iam", "readonly-role.yaml")
 OPERATOR_TEMPLATE = os.path.join(REPO, "iam", "operator-user.yaml")
 DATA_HOME = os.environ.get("AGENTIC_OPS_HOME", os.path.expanduser("~/.agentic-ops"))
 AWS_CONFIG = os.environ.get("AWS_CONFIG_FILE", os.path.expanduser("~/.aws/config"))
+LOGS_TEMPLATE = os.path.join(REPO, "iam", "logs-role.yaml")
 STACK = ROLE = "agentic-ops-readonly"
+LOGS_STACK = LOGS_ROLE = "agentic-ops-logs"
 OPERATOR_STACK = OPERATOR_USER = "agentic-ops-operator"
 ROLE_SESSION = "agentic-ops"
 PROBE = "agentic-ops-probe-does-not-exist"
@@ -89,7 +102,16 @@ def profile_name(target, env=None):
             raise ValueError("'%s': use lowercase letters, digits and '-'" % value)
     if env == MAP_DEFAULT_ENV:
         raise ValueError("'%s' is taken: it is how the map calls an environment without a name" % env)
+    for value in (target, env):
+        if value and (value.endswith("-logs") or (value == "logs" and value is env)):
+            raise ValueError("'%s' is taken: a name ending in 'logs' would clash with the profile for log access"
+                             % value)
     return "agentic-ops-%s%s" % (target, "-" + env if env else "")
+
+
+def logs_profile_name(target, env=None):
+    """The agent's second profile, for the logs the operator named."""
+    return profile_name(target, env) + "-logs"
 
 
 def operator_profile_name(target, env=None):
@@ -105,8 +127,8 @@ def label(target, env=None):
     return target + ("/" + env if env else "")
 
 
-def make_args(target, env=None):
-    return "TARGET=%s%s" % (target, " ENV=" + env if env else "")
+def make_args(target, env=None, logs=False):
+    return "TARGET=%s%s%s" % (target, " ENV=" + env if env else "", " LOGS=1" if logs else "")
 
 
 def parse_duration(text):
@@ -169,23 +191,24 @@ def session_opened_message(target, env, deadline, seconds):
         "; credentials renew hourly until then" if seconds > MAX_ASSUME else "")
 
 
-def renew_failed_message(target, env, why):
-    return "cannot renew the session for %s (%s): run make login %s" % (label(target, env), why,
-                                                                          make_args(target, env))
+def renew_failed_message(target, env, why, logs=False):
+    return "cannot renew the %ssession for %s (%s): run make login %s" % (
+        "log " if logs else "", label(target, env), why, make_args(target, env, logs))
 
 
-def credential_output(cache, now, target, env=None):
+def credential_output(cache, now, target, env=None, logs=False):
     """JSON for credential_process from a servable cache, or ValueError naming make login.
     Expiration is the earlier of the credentials' own and the deadline, so the CLI asks again
     at the deadline and gets a refusal."""
     plan = session_plan(cache, now)
+    what, args = "log session" if logs else "session", make_args(target, env, logs)
     if plan == "none":
-        raise ValueError("no session for %s: run make login %s" % (label(target, env), make_args(target, env)))
+        raise ValueError("no %s for %s: run make login %s" % (what, label(target, env), args))
     if plan == "ended":
-        raise ValueError("session for %s ended at %s: run make login %s"
-                         % (label(target, env), cache["deadline"], make_args(target, env)))
+        raise ValueError("%s for %s ended at %s: run make login %s"
+                         % (what, label(target, env), cache["deadline"], args))
     if plan != "serve":
-        raise ValueError(renew_failed_message(target, env, "credentials not renewed"))
+        raise ValueError(renew_failed_message(target, env, "credentials not renewed", logs))
     creds = cache["credentials"]
     expiration = min(parse_time(creds["Expiration"]), parse_time(cache["deadline"]))
     return json.dumps({"Version": 1, "AccessKeyId": creds["AccessKeyId"],
@@ -269,6 +292,69 @@ def temp_password(length=24):
 def denied(err):
     return any(s in str(err) for s in ("AccessDenied", "UnauthorizedOperation", "not authorized",
                                        "explicit deny"))
+
+
+def parse_picks(text, count):
+    """'1,3-5' -> [0, 2, 3, 4]; 'none' -> []. Raises ValueError on anything else."""
+    if text.strip().lower() == "none":
+        return []
+    picks = set()
+    for part in text.replace(" ", ",").split(","):
+        if not part:
+            continue
+        m = re.match(r"^(\d{1,4})(?:-(\d{1,4}))?$", part)
+        first, last = (int(m.group(1)), int(m.group(2) or m.group(1))) if m else (0, 0)
+        if not 1 <= first <= last <= count:
+            raise ValueError("'%s': use numbers from 1 to %d, e.g. 1,3-5, or none" % (part, count))
+        picks.update(range(first - 1, last))
+    if not picks:
+        raise ValueError("pick at least one number, or type none")
+    return sorted(picks)
+
+
+def log_key(source):
+    return (source["kind"], source["region"], source.get("name") or source["bucket"] + "/" + source["path"])
+
+
+def log_params(sources, partition="aws"):
+    """Parameters of iam/logs-role.yaml for these sources, each list sorted and without repeats."""
+    objects = [s for s in sources if s["kind"] == "alb"]
+    s3 = "arn:%s:s3:::" % partition
+    lists = {
+        "LogGroupArns": [s["arn"] for s in sources if s["kind"] == "group"],
+        "ObjectArns": [s3 + "%s/%s*" % (s["bucket"], s["path"]) for s in objects],
+        "BucketArns": [s3 + s["bucket"] for s in objects],
+        "KeyPrefixes": [s["path"] + "*" for s in objects]}
+    return {name: sorted(set(v)) for name, v in lists.items()}
+
+
+def log_params_problem(params):
+    """AWS limits: 4096 bytes for a parameter, 10240 characters for a role's inline policies.
+    Every name is in the policy twice, once allowed and once as the exception to the denial."""
+    sizes = {name: len(",".join(v)) for name, v in params.items()}
+    if max(sizes.values()) > 4000 or 2 * sum(sizes.values()) + 2000 > 10000:
+        return "too many sources for one role; choose fewer"
+    return None
+
+
+def alb_source(region, name, account, attributes):
+    """The access-log source of one load balancer; None when it writes none; a string when it
+    cannot be used."""
+    if attributes.get("access_logs.s3.enabled") != "true" or not attributes.get("access_logs.s3.bucket"):
+        return None
+    bucket, prefix = attributes["access_logs.s3.bucket"], attributes.get("access_logs.s3.prefix") or ""
+    if not re.match(r"^[A-Za-z0-9!_.'()/=@:+-]*$", prefix):
+        return "%s (%s): its log prefix has characters that a policy would read as a pattern" % (name, region)
+    path = "%sAWSLogs/%s/elasticloadbalancing/" % (prefix.strip("/") + "/" if prefix.strip("/") else "", account)
+    return {"kind": "alb", "region": region, "balancer": name, "bucket": bucket, "path": path}
+
+
+def source_line(source):
+    if source["kind"] == "alb":
+        return "load balancer %s  (%s)  s3://%s/%s" % (source["balancer"], source["region"], source["bucket"],
+                                                       source["path"])
+    return "log group %s  (%s)%s" % (source["name"], source["region"],
+                                     "  encrypted with your own key: will not be readable" if source.get("kms") else "")
 
 
 # --- I/O -----------------------------------------------------------------------------
@@ -434,8 +520,25 @@ def state_path(target):
     return os.path.join(target_dir(target), "aws.json")
 
 
-def cache_path(target, env=None):
-    return os.path.join(target_dir(target), "session%s.json" % ("-" + env if env else ""))
+def cache_path(target, env=None, logs=False):
+    return os.path.join(target_dir(target), "session%s%s.json" % ("-" + env if env else "", "-logs" if logs else ""))
+
+
+def raw_logs_dir(target, env=None):
+    """Where the log tools keep what they download: outside git, like everything under source/."""
+    return os.path.join(target_dir(target), "logs", env or MAP_DEFAULT_ENV)
+
+
+def raw_logs_size(target, env=None):
+    files = [os.path.join(b, n) for b, _, names in os.walk(raw_logs_dir(target, env)) for n in names]
+    return len(files), sum(os.path.getsize(f) for f in files)
+
+
+def remove_file(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 def manifest_path(target, env=None):
@@ -491,6 +594,7 @@ def remove_profile(name):
 def orphan_profiles(profiles, entries):
     """Our profiles (agentic-ops-*) that no saved entry names: left by an interrupted onboard."""
     used = {e.get(k) for e in entries for k in ("profile", "operator_profile", "admin_profile")}
+    used |= {(e.get("logs") or {}).get("profile") for e in entries}
     return sorted(p for p in profiles if p.startswith("agentic-ops-") and p not in used)
 
 
@@ -798,12 +902,12 @@ def choose_regions(operator, home, previous, wanted=None):
     return regions
 
 
-def write_agent_profile(target, env, region, quiet=False):
-    name = profile_name(target, env)
+def write_agent_profile(target, env, region, quiet=False, logs=False):
+    name = logs_profile_name(target, env) if logs else profile_name(target, env)
     # The PATH entry (e.g. /opt/homebrew/bin/python3) survives a Python upgrade; sys.executable may not.
     python = shutil.which("python3") or sys.executable
-    command = '"%s" "%s" creds --target %s%s' % (python, os.path.abspath(__file__), target,
-                                                  " --env " + env if env else "")
+    command = '"%s" "%s" creds --target %s%s%s' % (python, os.path.abspath(__file__), target,
+                                                    " --env " + env if env else "", " --logs" if logs else "")
     remove_profile(name)  # nothing else may stay in it: no source_profile, no keys
     aws("configure", "set", "credential_process", command, "--profile", name)
     aws("configure", "set", "region", region, "--profile", name)
@@ -849,7 +953,8 @@ def ensure_operator(admin, account, region, target, env):
     verb = "updated" if state == "changed" else "created"
     say("session needs another sign-in. An IAM user %s would be %s from %s:"
         % (OPERATOR_USER, verb, os.path.relpath(OPERATOR_TEMPLATE, REPO)))
-    say("  rights: sign in with aws login, take %s; no access keys; console password you set." % ROLE)
+    say("  rights: sign in with aws login, take %s, and %s if you create it;" % (ROLE, LOGS_ROLE))
+    say("  no access keys; console password you set.")
     if not confirm("%s it (CloudFormation stack %s in %s)?"
                    % ("Update" if state == "changed" else "Create", OPERATOR_STACK, region)):
         return None
@@ -1208,9 +1313,198 @@ def cmd_login(a):
         "deadline": deadline.replace(microsecond=0).isoformat(), "operator_profile": operator,
         "role_arn": entry["role_arn"], "credentials": creds})
     say(session_opened_message(a.target, a.env, deadline.replace(microsecond=0), seconds))
+    logs_ok = open_logs(a, entry, deadline, seconds)
     if not getattr(a, "no_scan", False):
         scan_after_login(a.target, a.env)
+    return 0 if logs_ok else 1
+
+
+def open_logs(a, entry, deadline, seconds):
+    """With LOGS=1 take the logs role until the same deadline; without it close an open log session."""
+    path = cache_path(a.target, a.env, logs=True)
+    if not getattr(a, "logs", False):
+        if os.path.exists(path):
+            remove_file(path)
+            say("OK  log session closed (LOGS=1 opens it)")
+        return True
+    logs = entry.get("logs")
+    if not logs:
+        say("FAIL  logs stay closed: none chosen yet, run make logs %s" % make_args(a.target, a.env))
+        return False
+    try:
+        creds = assume(entry["operator_profile"], logs["role_arn"], min(MAX_ASSUME, max(MIN_ASSUME, seconds)))
+    except RuntimeError as e:
+        remove_file(path)
+        say("FAIL  logs stay closed, cannot take the role %s: %s" % (LOGS_ROLE, last_line(e)))
+        return False
+    write_private(path, {"deadline": deadline.replace(microsecond=0).isoformat(),
+                         "operator_profile": entry["operator_profile"], "role_arn": logs["role_arn"],
+                         "credentials": creds})
+    say("OK  logs open until the same time: %d source%s, profile %s"
+        % (len(logs["sources"]), "" if len(logs["sources"]) == 1 else "s", logs["profile"]))
+    return True
+
+
+def find_log_sources(entry):
+    """What could be read, through the read-only role: (sources, remarks)."""
+    profile, sources, remarks = entry["profile"], [], []
+    for region in entry.get("regions") or [entry["region"]]:
+        tail = ("--profile", profile, "--region", region, "--output", "json")
+        try:
+            for lb in json.loads(aws("elbv2", "describe-load-balancers", *tail) or "{}").get("LoadBalancers", []):
+                if lb.get("Type") != "application":
+                    continue  # the other kinds write another format
+                found = json.loads(aws("elbv2", "describe-load-balancer-attributes", "--load-balancer-arn",
+                                       lb["LoadBalancerArn"], *tail))["Attributes"]
+                source = alb_source(region, lb["LoadBalancerName"], entry["account"],
+                                    {x["Key"]: x.get("Value") for x in found})
+                if isinstance(source, dict):
+                    sources.append(source)
+                else:
+                    remarks.append(source or "load balancer %s (%s) writes no access log"
+                                   % (lb["LoadBalancerName"], region))
+        except RuntimeError as e:
+            remarks.append("load balancers in %s not listed: %s" % (region, last_line(e)))
+        try:
+            for g in json.loads(aws("logs", "describe-log-groups", *tail) or "{}").get("logGroups", []):
+                sources.append({"kind": "group", "region": region, "name": g["logGroupName"], "arn": g["arn"],
+                                "kms": bool(g.get("kmsKeyId"))})
+        except RuntimeError as e:
+            remarks.append("log groups in %s not listed: %s" % (region, last_line(e)))
+    return sorted(sources, key=log_key), remarks
+
+
+def other_log_sources(entry, target, env):
+    """Sources chosen for other connections to the same account: they share its one logs role."""
+    return [s for t in all_targets() for e in (load_json(state_path(t)) or {}).get("accounts", [])
+            if e.get("account") == entry["account"] and (t, e.get("env")) != (target, env)
+            for s in (e.get("logs") or {}).get("sources", [])]
+
+
+def choose_log_sources(sources, current):
+    """The operator's pick; Enter keeps the current one."""
+    chosen = [i for i, s in enumerate(sources) if log_key(s) in current]
+    for i, source in enumerate(sources):
+        say("  %s %3d  %s" % ("*" if i in chosen else " ", i + 1, source_line(source)))
+    default = ",".join(str(i + 1) for i in chosen) or "none"
+
+    def problem(text):
+        try:
+            parse_picks(text, len(sources))
+        except ValueError as e:
+            return str(e)
+    return [sources[i] for i in parse_picks(
+        ask_until("Which may the agent read? Numbers, e.g. 1,3-5, or none", default, problem), len(sources))]
+
+
+def deploy_logs_role(admin, home, params):
+    return aws("cloudformation", "deploy", "--stack-name", LOGS_STACK, "--template-file", LOGS_TEMPLATE,
+               "--capabilities", "CAPABILITY_NAMED_IAM", "--no-fail-on-empty-changeset",
+               "--profile", admin, "--region", home,
+               "--parameter-overrides", *["%s=%s" % (k, ",".join(v)) for k, v in sorted(params.items())],
+               capture=False) == 0
+
+
+def cmd_logs(a):
+    """Choose what the agent may read; create, change or delete the logs role to match."""
+    need_tty("logs")
+    entry = require_entry(a.target, a.env)
+    if session_left(a.target, entry) <= 0:
+        die("the list is read through the agent's role: run make login %s first." % make_args(a.target, a.env))
+    admin = entry.get("admin_profile") or entry["operator_profile"]
+    ok, text = probe(admin)
+    if not ok or not text.startswith(entry["account"]):
+        die("admin profile %s: %s. Repair it with make onboard %s, then rerun."
+            % (admin, text, make_args(a.target, a.env)))
+    home, old = stack_regions(entry)[0], entry.get("logs") or {}
+    say("Looking for logs in %s..." % ", ".join(entry.get("regions") or [entry["region"]]))
+    sources, remarks = find_log_sources(entry)
+    for remark in remarks:
+        say("  -      " + remark)
+    current = {log_key(s) for s in old.get("sources", [])}
+    for gone in (s for s in old.get("sources", []) if log_key(s) not in {log_key(x) for x in sources}):
+        say("  NOTE   chosen before, not found now: %s" % source_line(gone))
+    if not sources and not old:
+        say("Nothing to read: no load balancer writes an access log and there are no log groups.")
+        return 0
+    picked = choose_log_sources(sources, current) if sources else []
+    others = other_log_sources(entry, a.target, a.env)
+    if not picked:
+        return turn_logs_off(a, entry, admin, home, others)
+    params = log_params(picked + others, entry["role_arn"].split(":")[1])
+    problem = log_params_problem(params)
+    if problem:
+        die(problem)
+    say("\nRole %s in account %s would read exactly this, and be denied everything else:"
+        % (LOGS_ROLE, entry["account"]))
+    for arn in params["LogGroupArns"] + params["ObjectArns"]:
+        say("  " + arn)
+    if others:
+        say("  (including what other connections to this account chose: they share the role)")
+    say("Logs can hold personal data and secrets an application printed. What the agent reads")
+    say("is sent to the model provider. Anyone in this account allowed sts:AssumeRole on the role")
+    say("may take it. The agent gets it after make login LOGS=1; the end of that session is kept")
+    say("on this machine, and keys already issued stay valid up to an hour after it.")
+    if not confirm("Create or update it (CloudFormation stack %s in %s)?" % (LOGS_STACK, home)):
+        say("Nothing changed.")
+        return 1
+    if entry.get("operator_user") and stack_state(admin, OPERATOR_STACK, OPERATOR_TEMPLATE, home) == "changed":
+        say("The operator user %s needs the right to take this role." % OPERATOR_USER)
+        if update_stack(admin, OPERATOR_STACK, OPERATOR_TEMPLATE, home, "operator user")[1] != "updated":
+            die("without it make login LOGS=1 cannot take the role. Nothing else changed.")
+    if not deploy_logs_role(admin, home, params):
+        die("deploy failed; see the stack events in the CloudFormation console.")
+    logs = {"role_arn": entry["role_arn"].rsplit("/", 1)[0] + "/" + LOGS_ROLE,
+            "profile": logs_profile_name(a.target, a.env), "sources": picked}
+    write_agent_profile(a.target, a.env, entry["region"], logs=True)
+    save_state(a.target, merge_entry(load_json(state_path(a.target)) or {}, dict(entry, logs=logs)))
+    say("OK  %d source%s. To open them: make login %s"
+        % (len(picked), "" if len(picked) == 1 else "s", make_args(a.target, a.env, logs=True)))
     return 0
+
+
+def turn_logs_off(a, entry, admin, home, others):
+    if not entry.get("logs"):
+        say("None chosen; log access stays off.")
+        return 0
+    if others:
+        what = "Remove this connection's sources from role %s (other connections keep theirs)?" % LOGS_ROLE
+    else:
+        what = "Turn log access off and delete role %s (stack %s)?" % (LOGS_ROLE, LOGS_STACK)
+    if not confirm(what):
+        say("Nothing changed.")
+        return 1
+    if others:
+        if not deploy_logs_role(admin, home, log_params(others, entry["role_arn"].split(":")[1])):
+            die("update failed; see the stack events in the CloudFormation console.")
+    else:
+        left = delete_stacks([(LOGS_STACK, "role", LOGS_ROLE)], admin, stack_regions(entry))
+        if left:
+            die("still in account %s: %s. Nothing local was removed; fix it and rerun."
+                % (entry["account"], "; ".join(left)))
+    forget_logs(a.target, a.env, entry)
+    save_state(a.target, merge_entry(load_json(state_path(a.target)) or {},
+                                     {k: v for k, v in entry.items() if k != "logs"}))
+    say("OK  log access is off")
+    offer_raw_logs_removal(a.target, a.env)
+    return 0
+
+
+def forget_logs(target, env, entry):
+    if entry.get("logs"):
+        remove_profile(entry["logs"]["profile"])
+    for path in (cache_path(target, env, logs=True), cache_path(target, env, logs=True) + ".lock"):
+        remove_file(path)
+
+
+def offer_raw_logs_removal(target, env):
+    files, size = raw_logs_size(target, env)
+    if files and confirm("Delete the %d downloaded log files (%.1f MB) in %s?"
+                         % (files, size / 1e6, raw_logs_dir(target, env))):
+        shutil.rmtree(raw_logs_dir(target, env))
+        say("OK  downloaded logs deleted")
+    elif files:
+        say("Kept: %s" % raw_logs_dir(target, env))
 
 
 def scan_after_login(target, env):
@@ -1243,7 +1537,8 @@ def now():
 def cmd_creds(a):
     """credential_process: serve, or renew inside the window, or refuse. Never signs in."""
     import fcntl
-    path = cache_path(a.target, a.env)
+    logs = getattr(a, "logs", False)
+    path = cache_path(a.target, a.env, logs)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path + ".lock", "w") as lock:
@@ -1254,17 +1549,17 @@ def cmd_creds(a):
                 try:
                     cache["credentials"] = assume(cache["operator_profile"], cache["role_arn"], plan[1])
                 except (RuntimeError, subprocess.TimeoutExpired) as e:
-                    raise ValueError(renew_failed_message(a.target, a.env, last_line(e)))
+                    raise ValueError(renew_failed_message(a.target, a.env, last_line(e), logs))
                 write_private(path, cache)
-            print(credential_output(cache, now(), a.target, a.env))
+            print(credential_output(cache, now(), a.target, a.env, logs))
         return 0
     except ValueError as e:
         print(str(e), file=sys.stderr)
         return 1
 
 
-def session_left(target, entry):
-    cache = load_json(cache_path(target, entry.get("env")))
+def session_left(target, entry, logs=False):
+    cache = load_json(cache_path(target, entry.get("env"), logs))
     return seconds_left(cache, now()) if cache and "deadline" in cache else 0
 
 
@@ -1309,8 +1604,72 @@ def check_entry(target, entry, closed_ok=False):
             report(False, what, "the call succeeded")
         except RuntimeError as e:
             report(denied(e), what, "" if denied(e) else last_line(e))
+    check_logs(target, entry, report)  # counts its failures through report()
     say(map_line(load_json(manifest_path(target, env)), target, env, now()))
     return 1 if failed else 0
+
+
+def check_logs(target, entry, report):
+    """The log session: chosen sources answer, anything else is refused. Failures are counted
+    by report(). No log session is not a failure."""
+    env, logs = entry.get("env"), entry.get("logs")
+    files, size = raw_logs_size(target, env)
+    if files:
+        say("    NOTE  downloaded logs kept: %d files, %.1f MB in %s" % (files, size / 1e6, raw_logs_dir(target, env)))
+    if not logs:
+        say("    NOTE  logs: off (the operator turns them on with make logs %s)" % make_args(target, env))
+        return
+    if session_left(target, entry, logs=True) <= 0:
+        say("    SKIP  logs: closed (make login %s opens them)" % make_args(target, env, logs=True))
+        return
+    tail, region = ("--profile", logs["profile"], "--output", "json"), entry.get("region") or "us-east-1"
+    try:
+        arn = aws("sts", "get-caller-identity", "--profile", logs["profile"], "--query", "Arn", "--output", "text")
+        report(":assumed-role/%s/" % LOGS_ROLE in arn, "assumes the logs role", arn)
+    except RuntimeError as e:
+        report(False, "assumes the logs role", last_line(e))
+        return
+    minute_ago = str(int((now().timestamp() - 60) * 1000))
+    for source in logs["sources"]:
+        call = (("s3api", "list-objects-v2", "--bucket", source["bucket"], "--prefix", source["path"],
+                 "--max-items", "1") if source["kind"] == "alb" else
+                ("logs", "filter-log-events", "--log-group-name", source["name"], "--start-time", minute_ago,
+                 "--max-items", "1"))
+        try:
+            aws(*call, *tail, "--region", source["region"])
+            report(True, "can read " + source_line(source))
+        except RuntimeError as e:
+            report(False, "can read " + source_line(source), last_line(e))
+    refused = [("another log group", ("logs", "filter-log-events", "--log-group-name", PROBE, "--start-time",
+                                      minute_ago, "--max-items", "1"), region),
+               ("secrets", ("secretsmanager", "get-secret-value", "--secret-id", PROBE), region)]
+    buckets = {s["bucket"]: s["region"] for s in logs["sources"] if s["kind"] == "alb"}
+    for bucket, where in sorted(buckets.items()):
+        refused.append(("the rest of its bucket", ("s3api", "list-objects-v2", "--bucket", bucket, "--max-items", "1"),
+                        where))
+    other, why = other_bucket(entry, buckets)
+    if other:
+        refused.append(("another bucket", ("s3api", "list-objects-v2", "--bucket", other, "--max-items", "1"), region))
+    else:
+        say("    NOTE  logs role and another bucket: not tried, %s" % why)
+    for what, call, where in refused:
+        try:
+            aws(*call, *tail, "--region", where)
+            report(False, "logs role cannot read " + what, "the call succeeded")
+        except RuntimeError as e:
+            report(denied(e), "logs role cannot read " + what, "" if denied(e) else last_line(e))
+
+
+def other_bucket(entry, chosen):
+    """(a bucket of the account that was not chosen, None) or (None, why there is none to try).
+    A made-up name would not do: S3 answers that it does not exist before it looks at the policy."""
+    try:
+        names = json.loads(aws("s3api", "list-buckets", "--query", "Buckets[].Name", "--output", "json",
+                               "--profile", entry["profile"]) or "[]") or []
+    except (RuntimeError, ValueError) as e:
+        return None, "the buckets could not be listed: %s" % last_line(e)
+    other = next((n for n in names if n not in chosen), None)
+    return (other, None) if other else (None, "the account has no bucket besides the chosen ones")
 
 
 def hook_active():
@@ -1361,17 +1720,20 @@ def profiles_to_remove(entry):
 
 def delete_from_account(entry, admin):
     """Delete the stacks where they really are, then ask IAM. Returns what is still there."""
-    regions = stack_regions(entry)
     stacks = ([(OPERATOR_STACK, "user", OPERATOR_USER)] if entry.get("operator_user") else []) \
-        + [(STACK, "role", ROLE)]
+        + ([(LOGS_STACK, "role", LOGS_ROLE)] if entry.get("logs") else []) + [(STACK, "role", ROLE)]
+    if entry.get("operator_user"):
+        try:  # created outside the stack, so the stack cannot delete the user while it exists
+            aws("iam", "delete-login-profile", "--user-name", OPERATOR_USER, "--profile", admin)
+        except RuntimeError as e:
+            if "NoSuchEntity" not in str(e):
+                return ["unknown, the deletion stopped: %s" % last_line(e)]
+    return delete_stacks(stacks, admin, stack_regions(entry))
+
+
+def delete_stacks(stacks, admin, regions):
     left = []
     try:
-        if entry.get("operator_user"):
-            try:  # created outside the stack, so the stack cannot delete the user while it exists
-                aws("iam", "delete-login-profile", "--user-name", OPERATOR_USER, "--profile", admin)
-            except RuntimeError as e:
-                if "NoSuchEntity" not in str(e):
-                    raise
         for stack, kind, name in stacks:
             region = find_stack(admin, stack, regions)
             if region:
@@ -1397,6 +1759,8 @@ def delete_later(entry, admin, sharing):
     if entry.get("operator_user"):
         lines += ["    aws iam delete-login-profile --user-name %s --profile %s" % (OPERATOR_USER, profile),
                   "    aws cloudformation delete-stack --stack-name %s%s" % (OPERATOR_STACK, tail)]
+    if entry.get("logs"):
+        lines.append("    aws cloudformation delete-stack --stack-name %s%s" % (LOGS_STACK, tail))
     return lines + ["    aws cloudformation delete-stack --stack-name %s%s" % (STACK, tail)]
 
 
@@ -1411,7 +1775,8 @@ def cmd_disconnect(a):
     if sharing:
         say("Also using this account's role: %s. Deleting the role cuts them off." % ", ".join(sharing))
     admin = entry.get("admin_profile") or operator
-    what = "role %s" % ROLE + (" and user %s" % OPERATOR_USER if entry.get("operator_user") else "")
+    what = "role %s" % ROLE + (", role %s" % LOGS_ROLE if entry.get("logs") else "") \
+        + (" and user %s" % OPERATOR_USER if entry.get("operator_user") else "")
     if confirm("Delete %s from the account (with profile %s)?" % (what, admin)):
         left = delete_from_account(entry, admin)
         if left:
@@ -1430,10 +1795,9 @@ def cmd_disconnect(a):
             pass
         remove_profile(name)
     remove_profile(entry["profile"])
-    try:
-        os.remove(cache_path(a.target, a.env))
-    except FileNotFoundError:
-        pass
+    remove_file(cache_path(a.target, a.env))
+    forget_logs(a.target, a.env, entry)
+    offer_raw_logs_removal(a.target, a.env)
     state = load_json(state_path(a.target)) or {}
     state["accounts"] = [e for e in state.get("accounts", []) if e.get("env") != a.env]
     if state["accounts"]:
@@ -1449,13 +1813,14 @@ def main(argv):
     sub = p.add_subparsers(dest="command", required=True)
     for name, func, need_target in (("onboard", cmd_onboard, False), ("login", cmd_login, True),
                                     ("creds", cmd_creds, True), ("check", cmd_check, False),
-                                    ("disconnect", cmd_disconnect, True)):
+                                    ("logs", cmd_logs, True), ("disconnect", cmd_disconnect, True)):
         s = sub.add_parser(name)
         s.add_argument("--target", required=need_target, default=None)
         s.add_argument("--env", default=None)
         s.add_argument("--duration", default=None)
         s.add_argument("--regions", default=None)
         s.add_argument("--no-scan", action="store_true")
+        s.add_argument("--logs", action="store_true")
         s.set_defaults(func=func)
     a = p.parse_args(argv)
     a.target = a.target or None

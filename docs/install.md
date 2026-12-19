@@ -39,6 +39,7 @@ asked only about what is broken.
 
 ```
 make login TARGET=northwind DURATION=8h     # operator: 15m..12h; then scans
+make login TARGET=northwind LOGS=1          # operator: the same, with the chosen logs
 make check                                  # anyone, the agent included
 make scan TARGET=northwind                  # anyone: rescan the account's VPCs
 make disconnect TARGET=northwind            # profiles, session, the role on "yes"
@@ -86,20 +87,76 @@ assumption for you to confirm or drop.
 
 ## What the role can see
 
-The role today covers the first stage, the map of an account. Log access
-comes with `/investigate`.
+This is `agentic-ops-readonly`, the role every session gets. It never reads
+logs; that is a second role, described below.
 
 | The role can                                              | The role cannot                                            |
 |-----------------------------------------------------------|------------------------------------------------------------|
 | describe EC2, VPC, load balancers, Auto Scaling, ECS, EKS | read S3 objects, secrets, SSM parameters, decrypt with KMS |
-| describe RDS, ElastiCache; list buckets, queues, topics   | read log events (yet), task definitions, Lambda functions  |
+| describe RDS, ElastiCache; list buckets, queues, topics   | read log events, task definitions, Lambda functions        |
 | list DNS records, certificates, CloudFront, WAF, alarms   | read instance user data, password data, console output     |
 | list log groups, stacks, tagged resources                 | start sessions, run commands, write anything               |
+
+## Logs
+
+Log access is off until you turn it on:
+
+```
+make login TARGET=northwind                 # the list is read through the first role
+make logs  TARGET=northwind                 # choose the sources; creates the second role on "yes"
+make login TARGET=northwind LOGS=1          # open them, until the same deadline
+```
+
+`make logs` lists the access logs of your Application Load Balancers and the
+CloudWatch log groups, and you pick by number. It shows the exact resources and
+creates the role `agentic-ops-logs` from `iam/logs-role.yaml`. The role reads
+those and is explicitly denied everything else, so a broader policy attached
+later adds nothing. For a load balancer it reaches only the path where AWS
+writes its logs, not the rest of the bucket; another load balancer that logs to
+the same path is readable too.
+
+A login without `LOGS=1` closes the logs for an agent that keeps its
+contract: it stops handing out the role's keys. Keys already handed out stay
+valid until AWS expires them, up to an hour later. Run `make logs` again to change the
+choice; choosing `none` deletes the role, or, when another connection to the
+same account still has sources, narrows it to theirs. `make check` tries each source, and
+tries sources you did not choose to see that they are refused. Connections to
+the same AWS account share the role, so it holds what all of them chose.
+
+Before you turn it on:
+
+- **What the agent reads is sent to the model provider.** Logs can hold
+  personal data, and sometimes secrets an application printed. The role limits
+  which logs are read, not what is in them.
+- **Downloaded logs stay on this machine,** in `source/<target>/logs/`,
+  outside git, readable by you only. `make check` says how much is there;
+  nothing deletes it for you, but `make disconnect` and choosing `none` offer
+  to. `tools/alb-logs.py` hides query strings when it prints; the files keep
+  them.
+- **Not readable:** logs encrypted with your own KMS key, Logs Insights, logs
+  that exist only on an instance.
+
+The agent reads them with two tools:
+
+```
+tools/alb-logs.py fetch --target northwind --date 2026-05-14
+tools/alb-logs.py query --dir <printed by fetch> --elb-status 502 --count-by target,target_status
+tools/cloudwatch-logs.py filter --target northwind --group /northwind/api --start 2h --pattern ERROR
+```
+
+`fetch` counts the day first and stops above 500 MB. Both say `TRUNCATED` when
+they show less than they found.
 
 ## Limits
 
 - The session window stops an agent that follows its contract, not an attacker
   already on your machine: the operator's own profiles are still there.
+- The same holds for logs. The session's end is kept in a file under
+  `source/`, which the agent's user can write, and your sign-in is what renews
+  it. What IAM enforces is which logs can be read, not until when. To end log
+  access for certain, choose `none` in `make logs` for every connection to the
+  account: the role is deleted when the last one does. Until then it reads
+  what the others chose.
 - The agent's profile stores the absolute path of this clone. If you move it,
   run `make onboard` again.
 
@@ -136,11 +193,12 @@ sentence. For a false positive, check by hand and commit with `--no-verify`.
 | `CLAUDE.md`         | the agent's contract, loaded by Claude Code                   |
 | `rules/`            | portable norms: AWS safety, evidence                          |
 | `.claude/skills/`   | `/spec`, `/critic`, `/map`                                    |
-| `tools/aws-role.py` | `make onboard / login / check / disconnect`                   |
+| `tools/aws-role.py` | `make onboard / login / logs / check / disconnect`            |
 | `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map          |
+| `tools/*-logs.py`   | read the logs you chose: load balancer and CloudWatch         |
 | `templates/`        | skeletons the skills fill in: `map/semantics.md`              |
 | `hooks/`            | `pre-commit`, turned on by `make hooks`                       |
-| `iam/`              | the read-only role and the operator user (CloudFormation)     |
+| `iam/`              | the read-only role, the logs role, the operator user          |
 | `tests/`            | stdlib `unittest`, `make test`                                |
 | `specs/`            | one directory per harness change: spec, checklist, verifications |
 | `docs/`             | this page                                                     |

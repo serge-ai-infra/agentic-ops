@@ -11,8 +11,11 @@ help: ## Show commands
 onboard: ## [TARGET=] [ENV=] [REGIONS=a,b]  Operator, once per account: sign-in, role, regions, profile; reconnects if connected
 	@$(ROLE) onboard $(ARGS)
 
-login: ## TARGET= [ENV=] [DURATION=1h] [SCAN=0]  Operator, daily: take the role, then scan; access ends after DURATION
-	@$(ROLE) login $(ARGS) $(if $(filter 0,$(SCAN)),--no-scan)
+login: ## TARGET= [ENV=] [DURATION=1h] [SCAN=0] [LOGS=1]  Operator, daily: take the role, then scan; access ends after DURATION
+	@$(ROLE) login $(ARGS) $(if $(filter 0,$(SCAN)),--no-scan) $(if $(filter 1,$(LOGS)),--logs)
+
+logs: ## TARGET= [ENV=]  Operator: choose which logs the agent may read; off until then, opened by login LOGS=1
+	@$(ROLE) logs $(ARGS)
 
 check: ## [TARGET=] [ENV=]  Role works, infrastructure visible, data out of reach (agent may run it)
 	@$(ROLE) check $(ARGS)
@@ -29,4 +32,4 @@ hooks: ## Operator, once per clone: turn on hooks/pre-commit (refuses target dat
 test: ## Run the tests (stdlib only)
 	@$(PYTHON) -m unittest discover tests
 
-.PHONY: help onboard login check scan disconnect hooks test
+.PHONY: help onboard login logs check scan disconnect hooks test
