@@ -85,6 +85,10 @@ critic read.
 And it says what it could not check, such as the kernel messages, which exist
 only on the host, and what would make each of those checkable.
 
+The report predates `tools/report-lint.py`, which now lists every statement of a
+report that carries no label. It is kept as written, so the linter lists those
+lines in it: run it on the report to see them.
+
 ## Check it yourself
 
 From the root of the repository:

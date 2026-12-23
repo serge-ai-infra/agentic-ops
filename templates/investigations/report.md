@@ -35,8 +35,8 @@ under the finding it supports.>
 
 ## Proposals
 
-Nothing here has been done. FACT: the plan allows no write (`plan.md`, "Not
-looked at").
+Nothing here has been done. FACT: the agent's roles allow no write
+(`iam/readonly-role.yaml`, `iam/logs-role.yaml`).
 
 1. **<Action>**: `<exact command or change>`. Blast radius (INTERPRETED, or
    FACT with its provenance): <what else is affected, for how long, and what

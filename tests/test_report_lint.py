@@ -41,7 +41,7 @@ operator chose a source.
 
 ## Proposals
 
-Nothing here has been done. FACT: the plan allows no write (`plan.md`).
+Nothing here has been done. FACT: the agent's roles allow no write (`iam/readonly-role.yaml`).
 
 1. **Ask the edge team**: which rule fired. INTERPRETED: it names the cause.
 
@@ -79,7 +79,7 @@ class ReportLint(unittest.TestCase):
         self.assertEqual(found(text), [19, 40])
 
     def test_the_fixed_proposals_line_is_a_statement_too(self):
-        self.assertEqual(found(GOOD.replace(" FACT: the plan allows no write (`plan.md`).", "")), [32])
+        self.assertEqual(found(GOOD.replace(" FACT: the agent's roles allow no write (`iam/readonly-role.yaml`).", "")), [32])
 
     def test_every_kind_of_list_item_is_its_own_statement(self):
         self.assertEqual(found(GOOD.replace("* **The CDN**: FACT, no access.", "* **The CDN**: no access.")), [41])
@@ -116,7 +116,8 @@ class ReportLint(unittest.TestCase):
 
     def test_its_known_limits_are_written_down(self):
         for limit in ("Headings are not checked", "anywhere in the text counts", "one prefix",
-                      "first row of a table", "HTML comment", "wraps"):
+                      "first row of a table", "HTML comment", "wraps", "exempt whatever follows",
+                      "`~~~` fence"):
             self.assertIn(limit, lint.__doc__)
 
     def test_the_skill_runs_it_before_handing_over(self):
@@ -129,6 +130,13 @@ class ReportLint(unittest.TestCase):
         self.addCleanup(os.unlink, f.name)
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(lint.main([f.name]), 1)
+
+    def test_the_example_report_predates_the_linter(self):
+        example = os.path.join(ROOT, "examples", "northwind", "investigations", "2026-05-14-api-502")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lint.main([os.path.join(example, "report.md")]), 1)
+        with open(os.path.join(ROOT, "examples", "README.md")) as f:
+            self.assertIn("predates `tools/report-lint.py`", f.read())
 
 
 if __name__ == "__main__":
