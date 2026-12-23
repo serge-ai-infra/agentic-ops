@@ -1381,6 +1381,46 @@ def other_log_sources(entry, target, env):
             for s in (e.get("logs") or {}).get("sources", [])]
 
 
+def account_connections(entry):
+    """Every connection to the same AWS account, this one included."""
+    return [e for t in all_targets() for e in (load_json(state_path(t)) or {}).get("accounts", [])
+            if e.get("account") == entry["account"]] or [entry]
+
+
+def account_regions(entry):
+    """The home regions of every connection to this account, this connection's first."""
+    regions = list(stack_regions(entry))
+    for e in account_connections(entry):
+        regions += [r for r in stack_regions(e) if r not in regions]
+    return regions
+
+
+def logs_home(entry, target=None, env=None, admin=None):
+    """The region of the account's one logs stack: where it was first created. Kept in the state
+    of every connection that uses it. Log access chosen before that was kept has no record of
+    it: then, given an admin profile, look for the stack in every connection's home region."""
+    mine = (entry.get("logs") or {}).get("stack_region")
+    if mine:
+        return mine
+    for t in all_targets():
+        for e in (load_json(state_path(t)) or {}).get("accounts", []):
+            if e.get("account") == entry["account"] and (t, e.get("env")) != (target, env) \
+                    and (e.get("logs") or {}).get("stack_region"):
+                return e["logs"]["stack_region"]
+    if admin:
+        found = find_stack(admin, LOGS_STACK, account_regions(entry))
+        if found:
+            return found
+    return stack_regions(entry)[0]
+
+
+def logs_regions(entry):
+    """Where to look for the logs stack when deleting it: its own region first, then every
+    region a connection to this account calls home."""
+    home = logs_home(entry)
+    return [home] + [r for r in account_regions(entry) if r != home]
+
+
 def choose_log_sources(sources, current):
     """The operator's pick; Enter keeps the current one."""
     chosen = [i for i, s in enumerate(sources) if log_key(s) in current]
@@ -1410,13 +1450,15 @@ def cmd_logs(a):
     need_tty("logs")
     entry = require_entry(a.target, a.env)
     if session_left(a.target, entry) <= 0:
-        die("the list is read through the agent's role: run make login %s first." % make_args(a.target, a.env))
+        die("the list is read through the agent's role, and its session has ended. Run make login %s,"
+            " then make logs %s again, then make login %s to open the new choice."
+            % (make_args(a.target, a.env), make_args(a.target, a.env), make_args(a.target, a.env, logs=True)))
     admin = entry.get("admin_profile") or entry["operator_profile"]
     ok, text = probe(admin)
     if not ok or not text.startswith(entry["account"]):
         die("admin profile %s: %s. Repair it with make onboard %s, then rerun."
             % (admin, text, make_args(a.target, a.env)))
-    home, old = stack_regions(entry)[0], entry.get("logs") or {}
+    home, old = logs_home(entry, a.target, a.env, admin), entry.get("logs") or {}
     say("Looking for logs in %s..." % ", ".join(entry.get("regions") or [entry["region"]]))
     sources, remarks = find_log_sources(entry)
     for remark in remarks:
@@ -1455,7 +1497,7 @@ def cmd_logs(a):
     if not deploy_logs_role(admin, home, params):
         die("deploy failed; see the stack events in the CloudFormation console.")
     logs = {"role_arn": entry["role_arn"].rsplit("/", 1)[0] + "/" + LOGS_ROLE,
-            "profile": logs_profile_name(a.target, a.env), "sources": picked}
+            "profile": logs_profile_name(a.target, a.env), "sources": picked, "stack_region": home}
     write_agent_profile(a.target, a.env, entry["region"], logs=True)
     save_state(a.target, merge_entry(load_json(state_path(a.target)) or {}, dict(entry, logs=logs)))
     say("OK  %d source%s. To open them: make login %s"
@@ -1478,7 +1520,7 @@ def turn_logs_off(a, entry, admin, home, others):
         if not deploy_logs_role(admin, home, log_params(others, entry["role_arn"].split(":")[1])):
             die("update failed; see the stack events in the CloudFormation console.")
     else:
-        left = delete_stacks([(LOGS_STACK, "role", LOGS_ROLE)], admin, stack_regions(entry))
+        left = delete_stacks([(LOGS_STACK, "role", LOGS_ROLE)], admin, logs_regions(entry))
         if left:
             die("still in account %s: %s. Nothing local was removed; fix it and rerun."
                 % (entry["account"], "; ".join(left)))
@@ -1728,7 +1770,8 @@ def delete_from_account(entry, admin):
         except RuntimeError as e:
             if "NoSuchEntity" not in str(e):
                 return ["unknown, the deletion stopped: %s" % last_line(e)]
-    return delete_stacks(stacks, admin, stack_regions(entry))
+    regions = logs_regions(entry) if entry.get("logs") else stack_regions(entry)
+    return delete_stacks(stacks, admin, regions + [r for r in stack_regions(entry) if r not in regions])
 
 
 def delete_stacks(stacks, admin, regions):
@@ -1760,7 +1803,8 @@ def delete_later(entry, admin, sharing):
         lines += ["    aws iam delete-login-profile --user-name %s --profile %s" % (OPERATOR_USER, profile),
                   "    aws cloudformation delete-stack --stack-name %s%s" % (OPERATOR_STACK, tail)]
     if entry.get("logs"):
-        lines.append("    aws cloudformation delete-stack --stack-name %s%s" % (LOGS_STACK, tail))
+        lines.append("    aws cloudformation delete-stack --stack-name %s --profile %s --region %s"
+                     % (LOGS_STACK, profile, logs_home(entry)))
     return lines + ["    aws cloudformation delete-stack --stack-name %s%s" % (STACK, tail)]
 
 

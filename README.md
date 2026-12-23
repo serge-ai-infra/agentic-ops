@@ -29,9 +29,18 @@ because it gets acted on.
 - **No keys, no MCP server.** Nothing extra to install, update or trust with a
   token.
 - **Access that ends.** The operator opens a session of 15 minutes to 12 hours.
-  The agent cannot extend it.
+  An agent that keeps its contract cannot extend it; AWS does not enforce the
+  deadline (see the install guide's Limits).
 - **Writes are proposals.** The agent writes down the command and its blast
   radius; a human decides.
+- **Investigations with a plan.** `/investigate` proposes the question,
+  sources and size of each read, and reads logs only after your yes; like the
+  session deadline, that rests on the agent's contract, not on AWS. Every
+  statement in its report carries a label: fact, observation, interpretation,
+  assumption or unknown. Before handing a report over, the agent
+  runs a script that lists every paragraph without one; whether a sentence
+  is covered, or its label is right, is the critic's to check. No live report
+  has yet come through the critic without an unlabelled statement.
 - **An independent critic.** A fresh agent gets the artifacts, not the
   reasoning, and re-derives each claim.
 
@@ -48,7 +57,8 @@ flowchart LR
     profile --> agent[Claude Code]
     rules[rules/] --> agent
     agent -->|reads| aws[(AWS account)]
-    agent -->|artifacts, not reasoning| critic["/critic<br/>fresh agent"]
+    agent -->|/investigate: plan, yes, evidence| report[report<br/>under source/]
+    report -->|artifacts, not reasoning| critic["/critic<br/>fresh agent"]
     agent -->|any write| proposal[proposal] --> op
     critic -->|verdict| op
 ```

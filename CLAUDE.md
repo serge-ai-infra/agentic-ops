@@ -31,11 +31,16 @@ is what the agent follows; `README.md` is for people.
   an `AccessDenied` is an answer, not something to work around.
 - Reading this repo and `source/<target>/`.
 - `make check`, `make test`, `make scan`.
-- Reading chosen logs while a log session is open. What is downloaded stays in
+- Reading chosen logs while a log session is open: in `/investigate`, within
+  the plan the operator agreed to (below); in `/critic`, the same sources the
+  work under check read, to re-derive its claims. What is downloaded stays in
   `source/<target>/logs/`; quote from it only what the finding needs.
 - Writing under `source/<target>/map/`: `make scan` generates `topology.yaml`
   and `raw/`; `/map` writes its own block of `semantics.md`. Never edit the
   generated files by hand.
+- Writing under `source/<target>/investigations/`: `/investigate` writes
+  `plan.md`, `report.md` and `evidence/` there. A report proposes map changes;
+  it never makes them.
 
 ## Only after the operator's "yes"
 
@@ -44,6 +49,8 @@ is what the agent follows; `README.md` is for people.
 - `git commit --no-verify`. `hooks/pre-commit` refused for a reason: show its
   output and what you checked by hand.
 - Installing anything on the operator's machine.
+- Reading logs for an investigation. `/investigate` proposes the plan first:
+  question, sources, what it leaves out, size of each read.
 
 ## Changing the harness
 
@@ -76,11 +83,12 @@ gitignored). Do not copy it into the tree, even temporarily.
 | Path                | What                                                            |
 |---------------------|-----------------------------------------------------------------|
 | `rules/`            | portable norms every skill reads; nothing target-specific       |
-| `.claude/skills/`   | `/spec`, `/critic`, `/map`                                      |
+| `.claude/skills/`   | `/spec`, `/critic`, `/map`, `/investigate`                      |
 | `tools/aws-role.py` | `make onboard / login / logs / check / disconnect`              |
 | `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map            |
 | `tools/*-logs.py`   | read the logs the operator chose: load balancer, CloudWatch     |
-| `templates/`        | skeletons the skills fill in: `map/semantics.md`                |
+| `tools/report-lint.py` | an investigation report's statements without a label         |
+| `templates/`        | skeletons: `map/semantics.md`, `investigations/plan.md`, `report.md` |
 | `hooks/`            | `pre-commit`: refuses target data, credentials, real AWS ids    |
 | `iam/`              | the read-only role, the logs role, the operator user            |
 | `tests/`            | stdlib `unittest`, run by `make test`                           |

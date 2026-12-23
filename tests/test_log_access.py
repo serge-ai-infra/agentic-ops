@@ -196,7 +196,7 @@ class Local(unittest.TestCase):
             self.assertIn(said, out)
             self.assertNotIn("logs role", out)
 
-    def choose(self, answer, yes=True, entry=ENTRY):
+    def choose(self, answer, yes=True, entry=ENTRY, describe=lambda args: "CREATE_COMPLETE"):
         self.save(entry)
         self.login()
         self.calls, asked = [], []
@@ -210,7 +210,7 @@ class Local(unittest.TestCase):
                 {"Key": "access_logs.s3.prefix", "Value": "lb"}]}),
             ("logs", "describe-log-groups"): json.dumps({"logGroups": [
                 {"logGroupName": g["name"], "arn": g["arn"]} for g in (GROUP, OTHER)]}),
-            ("cloudformation", "describe-stacks"): lambda args: "CREATE_COMPLETE",
+            ("cloudformation", "describe-stacks"): describe,
             ("iam", "get-role"): RuntimeError("An error occurred (NoSuchEntity)")}
         with mock.patch.object(r, "ask", lambda prompt, default="": default if answer is None else answer), \
                 mock.patch.object(r, "confirm", lambda q: asked.append(q) or yes):
@@ -228,6 +228,16 @@ class Local(unittest.TestCase):
         self.assertEqual(self.entry()["logs"]["sources"], [ALB, GROUP])
         self.assertIn(("configure", "set", "region", "eu-west-1", "--profile", "agentic-ops-northwind-logs"),
                       self.calls)
+
+    def test_logs_after_the_session_ended_names_all_three_steps(self):
+        self.save(ENTRY)
+        err = io.StringIO()
+        with mock.patch.object(r, "need_tty", lambda c: None), mock.patch.object(r, "session_left", lambda *a, **k: 0), \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            r.cmd_logs(argparse.Namespace(target="northwind", env=None))
+        text = err.getvalue()
+        self.assertLess(text.index("make login TARGET=northwind,"), text.index("make logs TARGET=northwind"))
+        self.assertLess(text.index("make logs TARGET=northwind"), text.index("make login TARGET=northwind LOGS=1"))
 
     def test_logs_without_yes_changes_nothing(self):
         code, _, _, deploys = self.choose("1,2", yes=False)
@@ -255,6 +265,33 @@ class Local(unittest.TestCase):
         _, _, _, deploys = self.choose("none", entry=CHOSEN)
         self.assertIn("LogGroupArns=" + OTHER["arn"], deploys[0])
         self.assertFalse(any(c[:2] == ("cloudformation", "delete-stack") for c in self.calls))
+
+    def test_the_logs_stack_stays_in_the_region_it_was_created_in(self):
+        away = dict(CHOSEN, region="eu-central-1", regions=["eu-central-1"], stack_region="eu-central-1",
+                    logs=dict(CHOSEN["logs"], sources=[OTHER], stack_region="eu-central-1"))
+        self.save(away, target="southwind")
+        _, _, _, deploys = self.choose("2")
+        self.assertEqual(deploys[0][deploys[0].index("--region") + 1], "eu-central-1")
+        self.assertEqual(self.entry()["logs"]["stack_region"], "eu-central-1")
+        # The last connection to turn it off deletes it there.
+        r.save_state("southwind", {"accounts": []})
+        _, out, _, _ = self.choose("none", entry=dict(CHOSEN, logs=dict(CHOSEN["logs"], stack_region="eu-central-1")))
+        gone = [c[c.index("--region") + 1] for c in self.calls if c[:2] == ("cloudformation", "delete-stack")]
+        self.assertEqual(gone, ["eu-central-1"], out)
+
+    def test_a_logs_stack_made_before_its_region_was_kept_is_found(self):
+        old = dict(CHOSEN, region="eu-central-1", regions=["eu-central-1"], stack_region="eu-central-1",
+                   logs=dict(CHOSEN["logs"], sources=[OTHER]))  # no stack_region: chosen before it was kept
+        self.save(old, target="southwind")
+
+        def where(args):
+            region = args[args.index("--region") + 1]
+            if region != "eu-central-1":
+                raise RuntimeError("An error occurred (ValidationError): Stack with id agentic-ops-logs does not exist")
+            return "UPDATE_COMPLETE"
+        _, _, _, deploys = self.choose("2", describe=where)
+        self.assertEqual(deploys[0][deploys[0].index("--region") + 1], "eu-central-1")
+        self.assertEqual(self.entry()["logs"]["stack_region"], "eu-central-1")
 
     def test_disconnect_removes_everything_of_log_access(self):
         self.save(CHOSEN)

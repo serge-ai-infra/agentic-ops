@@ -6,7 +6,7 @@
         [--pattern '?ERROR ?WARN'] [--limit 200]
 
 Needs a log session: make login TARGET=... LOGS=1. --pattern is a CloudWatch filter pattern,
-passed on as it is. --start and --end take a UTC time (2026-05-14T14:00:00Z) or a distance back
+passed on as it is, also one that starts with "-" (--pattern '-"DEBUG"'). --start and --end take a UTC time (2026-05-14T14:00:00Z) or a distance back
 from now (15m, 2h, 7d).
 
 The answer says whether it is complete: "# TRUNCATED" as the last line means more events matched
@@ -91,6 +91,11 @@ def main(argv=None, now=None):
             s.add_argument("--end")
             s.add_argument("--pattern")
             s.add_argument("--limit", type=int, default=200)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i, arg in enumerate(argv[:-1]):  # a pattern such as -"DEBUG" is not an option
+        if arg == "--pattern":
+            argv[i:i + 2] = ["--pattern=" + argv[i + 1]]
+            break
     a = p.parse_args(argv)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     try:
@@ -118,7 +123,7 @@ def main(argv=None, now=None):
                 args = ["logs", "filter-log-events", "--log-group-name", s["name"], "--start-time", str(start),
                         "--end-time", str(end), "--no-paginate", "--output", "json",
                         "--profile", logs["profile"], "--region", s["region"]]
-                args += ["--filter-pattern", a.pattern] if a.pattern else []
+                args += ["--filter-pattern=" + a.pattern] if a.pattern else []
                 return json.loads(role.aws(*args, *(["--next-token", token] if token else [])) or "{}")
             events, more = collect(call, a.limit)
             for event in events:

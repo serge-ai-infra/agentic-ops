@@ -85,6 +85,30 @@ In Claude Code, `/map northwind` runs the scan and fills the candidates block
 of `semantics.md`: names that disagree with what the API shows, each an
 assumption for you to confirm or drop.
 
+## Investigate
+
+In Claude Code, `/investigate northwind <symptom>`, or with the ticket's text
+pasted after it. The agent reads the map and earlier investigations, then
+proposes a plan: the question in its own words, the sources, what it will not
+look at, and how much it will read. It reads no log until you say yes, and asks
+again if it needs more.
+
+```
+source/northwind/investigations/<date>-<slug>/
+  plan.md            what you agreed to, with the time of each yes
+  evidence/          derived tables, each starting with its command
+  report.md          every statement labelled; proposals, never actions
+```
+
+Raw logs stay in `source/northwind/logs/`. The report proposes changes to
+`semantics.md`; you make them. A report is not to be acted on until you type
+`/critic <directory>`, which writes `verification.md` next to it. Only you can
+start the critic.
+
+It reads what this harness reaches: the map, describe calls, the load balancer
+logs and log groups you chose. A tracker, a database, logs on an instance and
+Logs Insights are not reachable; the report says so under "Not covered".
+
 ## What the role can see
 
 This is `agentic-ops-readonly`, the role every session gets. It never reads
@@ -192,11 +216,11 @@ sentence. For a false positive, check by hand and commit with `--no-verify`.
 |---------------------|---------------------------------------------------------------|
 | `CLAUDE.md`         | the agent's contract, loaded by Claude Code                   |
 | `rules/`            | portable norms: AWS safety, evidence                          |
-| `.claude/skills/`   | `/spec`, `/critic`, `/map`                                    |
+| `.claude/skills/`   | `/spec`, `/critic`, `/map`, `/investigate`                    |
 | `tools/aws-role.py` | `make onboard / login / logs / check / disconnect`            |
 | `tools/aws-scan.py` | `make scan`: a connected account's VPCs into the map          |
 | `tools/*-logs.py`   | read the logs you chose: load balancer and CloudWatch         |
-| `templates/`        | skeletons the skills fill in: `map/semantics.md`              |
+| `templates/`        | skeletons the skills fill in: map, investigation plan, report |
 | `hooks/`            | `pre-commit`, turned on by `make hooks`                       |
 | `iam/`              | the read-only role, the logs role, the operator user          |
 | `tests/`            | stdlib `unittest`, `make test`                                |

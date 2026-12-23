@@ -68,6 +68,14 @@ class CloudWatch(unittest.TestCase):
         self.assertEqual((code, self.calls), (1, []))
         self.assertIn("make logs", err)
 
+    def test_a_pattern_that_starts_with_a_minus_reaches_aws_whole(self):
+        code, _, _ = self.filter("--pattern", '-"MY-015116"')
+        self.assertEqual(code, 0)
+        self.assertIn('--filter-pattern=-"MY-015116"', self.calls[0])
+        self.calls = []
+        self.filter("--pattern", "?ERROR ?WARN")
+        self.assertIn("--filter-pattern=?ERROR ?WARN", self.calls[0])
+
     def test_a_closed_session_names_the_command(self):
         code, _, err = self.filter(left=0)
         self.assertEqual((code, self.calls), (1, []))
